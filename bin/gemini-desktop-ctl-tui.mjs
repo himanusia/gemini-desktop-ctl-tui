@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * gemini-desktop-ctl-tui — Full-screen OpenCode / Claude Code style interactive TUI
- * plugin for gemini-desktop-ctl.
+ * gemini-desktop-ctl-tui — OpenCode / Claude Code style full-screen TUI
+ * plugin for gemini-desktop-ctl (v0.4.0).
  */
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,13 +11,14 @@ import readline from 'node:readline';
 import {
   ANSI,
   MODELS,
+  filterSessions,
   formatGdcError,
   getSlashMatches,
   renderFrame,
   resolveSlashCommand,
 } from '../src/render.mjs';
 
-const VERSION = '0.3.2';
+const VERSION = '0.4.0';
 const GDC_BIN = process.env.GEMINI_CTL_BIN || path.join(os.homedir(), '.local', 'bin', 'gemini-desktop-ctl');
 
 function runGdc(args, timeoutMs = 45000, { restoreWindow = false } = {}) {
@@ -47,29 +48,30 @@ async function runGdcJson(args, timeoutMs = 45000, opts = {}) {
   return JSON.parse(out);
 }
 
-function nowTime() {
-  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function shortCwd() {
+  const cwd = process.cwd();
+  const home = os.homedir();
+  return cwd.startsWith(home) ? `~${cwd.slice(home.length) || ''}` : cwd;
 }
 
 function printCliHelp() {
-  console.log(`Gemini Desktop TUI (v${VERSION}) — full-screen plugin for gemini-desktop-ctl
+  console.log(`Gemini Desktop TUI (v${VERSION}) — OpenCode / Claude Code style plugin for gemini-desktop-ctl
 
 Usage:
   gemini-desktop-ctl tui
   gemini-desktop-ctl-tui [--version | --help]
 
-Shortcuts inside TUI:
-  Ctrl+B        Toggle sessions sidebar
+Shortcuts:
+  Ctrl+P        Open fuzzy session picker (/resume)
   Ctrl+M        Open model picker (Helium / Neon / Carbon)
   Ctrl+F        Toggle cross-Space --restore-window fallback
   Ctrl+A        Approve pending Allow/Izinkan prompt
-  Ctrl+R        Refresh status, sessions, and latest reply
-  Tab / Esc     Switch focus between sidebar and composer
+  Ctrl+R        Sync live session & history
   PgUp / PgDn   Scroll transcript
   Ctrl+C        Exit
 
 Slash commands:
-  /resume [query], /chats, /model [name], /new <prompt>, /read, /status, /acc, /foreground, /clear, /help, /quit`);
+  /resume [query], /new <prompt>, /model [name], /status, /read, /acc, /foreground, /clear, /help, /quit`);
 }
 
 class GeminiDesktopTuiApp {
@@ -78,20 +80,21 @@ class GeminiDesktopTuiApp {
       connected: false,
       activeChat: 'Connecting…',
       currentModel: 'Neon',
+      cwd: shortCwd(),
       generating: false,
       approvalPending: false,
       restoreWindow: process.env.GEMINI_CTL_RESTORE_WINDOW === '1',
-      busyLabel: 'Connecting',
+      busyLabel: 'Syncing',
       spinnerIdx: 0,
-      sidebarOpen: true,
-      sidebarIdx: 0,
       chats: [],
       messages: [],
       input: '',
       cursor: 0,
-      focus: 'input', // 'input' | 'sidebar'
       scrollOffset: 0,
       slashIdx: 0,
+      sessionModalOpen: false,
+      sessionFilter: '',
+      sessionIdx: 0,
       modelModalOpen: false,
       modelIdx: 1,
     };
@@ -111,12 +114,7 @@ class GeminiDesktopTuiApp {
   }
 
   pushMsg(role, text, extra = {}) {
-    this.state.messages.push({
-      role,
-      text: String(text || ''),
-      time: nowTime(),
-      ...extra,
-    });
+    this.state.messages.push({ role, text: String(text || ''), ...extra });
     this.state.scrollOffset = 0;
     this.render();
   }
@@ -166,10 +164,20 @@ class GeminiDesktopTuiApp {
       role: t.role === 'user' ? 'user' : 'assistant',
       text: String(t.text || ''),
       model: t.role === 'assistant' ? this.state.currentModel : undefined,
-      time: '',
     }));
     this.state.scrollOffset = 0;
     return true;
+  }
+
+  openSessionModal() {
+    this.loadCachedSessions();
+    this.state.modelModalOpen = false;
+    this.state.sessionModalOpen = true;
+    this.state.sessionFilter = '';
+    const activeIdx = this.state.chats.findIndex((c) => c.selected);
+    this.state.sessionIdx = activeIdx >= 0 ? activeIdx : 0;
+    this.render();
+    void this.refreshChats();
   }
 
   async refreshChats() {
@@ -180,8 +188,8 @@ class GeminiDesktopTuiApp {
       this.saveSidebarCache(this.state.chats);
       const activeIdx = this.state.chats.findIndex((c) => c.selected);
       if (activeIdx >= 0) {
-        this.state.sidebarIdx = activeIdx;
         this.state.activeChat = this.state.chats[activeIdx].title;
+        if (!this.state.sessionFilter) this.state.sessionIdx = activeIdx;
       }
       this.state.connected = true;
     } catch (err) {
@@ -205,8 +213,6 @@ class GeminiDesktopTuiApp {
       if (Array.isArray(st.chats) && st.chats.length > 0) {
         this.state.chats = st.chats.slice(0, 30);
         this.saveSidebarCache(this.state.chats);
-        const activeIdx = this.state.chats.findIndex((c) => c.selected);
-        if (activeIdx >= 0) this.state.sidebarIdx = activeIdx;
       }
       if (pullReply && Array.isArray(st.turns) && st.turns.length > 0) {
         this.applyTurns(st.turns);
@@ -219,19 +225,17 @@ class GeminiDesktopTuiApp {
   }
 
   async switchChat(title) {
-    this.setBusy('Switching chat');
+    this.state.sessionModalOpen = false;
+    this.setBusy('Switching session');
     try {
       const res = await runGdcJson(['switch-chat', title, '--with-history'], 90000, this.gdcOpts());
       this.state.activeChat = res.activeChat?.title || res.switchedTo || title;
       this.state.currentModel = res.currentModel || this.state.currentModel;
       this.state.generating = Boolean(res.generating);
       this.state.approvalPending = Boolean(res.approvalPending);
-      this.state.focus = 'input';
       if (Array.isArray(res.chats) && res.chats.length > 0) {
         this.state.chats = res.chats.slice(0, 30);
         this.saveSidebarCache(this.state.chats);
-        const activeIdx = this.state.chats.findIndex((c) => c.selected);
-        if (activeIdx >= 0) this.state.sidebarIdx = activeIdx;
       }
       const loaded = this.applyTurns(res.turns);
       if (!loaded) {
@@ -274,8 +278,8 @@ class GeminiDesktopTuiApp {
     this.pushMsg(
       'system',
       this.state.restoreWindow
-        ? 'Cross-Space fallback ENABLED (--restore-window). Actions can briefly bring Gemini Desktop forward if it is on another Space.'
-        : 'Cross-Space fallback DISABLED (silent background mode only).',
+        ? 'Cross-Space fallback ENABLED (--restore-window).'
+        : 'Cross-Space fallback DISABLED (silent background mode).',
       { level: this.state.restoreWindow ? 'warn' : 'info' }
     );
   }
@@ -292,74 +296,32 @@ class GeminiDesktopTuiApp {
     }
 
     if (resolved.type === 'unknown') {
-      this.pushMsg('system', `Unknown command "${resolved.command}". Type /help to see available commands.`, { level: 'error' });
+      this.pushMsg('system', `Unknown command "${resolved.command}". Type /help to see commands.`, { level: 'error' });
       return;
     }
 
     if (resolved.type === 'command') {
       const { cmd, arg } = resolved;
-      if (cmd === '/quit') {
-        this.cleanupAndExit(0);
-        return;
-      }
-      if (cmd === '/clear') {
-        this.state.messages = [];
-        this.state.scrollOffset = 0;
-        this.render();
-        return;
-      }
+      if (cmd === '/quit') { this.cleanupAndExit(0); return; }
+      if (cmd === '/clear') { this.state.messages = []; this.state.scrollOffset = 0; this.render(); return; }
       if (cmd === '/help') {
         this.pushMsg(
           'system',
-          'Shortcuts: Ctrl+B sidebar · Ctrl+M model · Ctrl+F cross-Space · Ctrl+A approve · Ctrl+R refresh · PgUp/Dn scroll · Ctrl+C quit\nCommands: /resume [query] · /chats · /model [helium|neon|carbon] · /new <prompt> · /read · /status · /acc · /foreground · /clear · /quit'
+          'Shortcuts: Ctrl+P sessions · Ctrl+M model · Ctrl+F cross-Space · Ctrl+A approve · Ctrl+R sync · PgUp/Dn scroll · Ctrl+C quit\nCommands: /resume [query] · /new <prompt> · /model [helium|neon|carbon] · /status · /read · /acc · /foreground · /clear · /quit'
         );
         return;
       }
-      if (cmd === '/foreground') {
-        this.toggleForeground();
-        return;
-      }
+      if (cmd === '/foreground') { this.toggleForeground(); return; }
       if (cmd === '/resume') {
-        if (arg) {
-          await this.switchChat(arg);
-          return;
-        }
-        this.state.sidebarOpen = true;
-        this.state.focus = 'sidebar';
-        this.loadCachedSessions();
-        this.render();
-        void this.refreshChats();
+        if (arg) await this.switchChat(arg);
+        else this.openSessionModal();
         return;
       }
-      if (cmd === '/chats') {
-        this.state.sidebarOpen = !this.state.sidebarOpen;
-        this.state.focus = this.state.sidebarOpen ? 'sidebar' : 'input';
-        this.loadCachedSessions();
-        this.render();
-        if (this.state.sidebarOpen) {
-          void this.refreshChats();
-        }
-        return;
-      }
-      if (cmd === '/status') {
-        await this.refreshAll();
-        return;
-      }
-      if (cmd === '/read') {
-        await this.refreshAll({ pullReply: true });
-        return;
-      }
-      if (cmd === '/acc') {
-        await this.approvePending();
-        return;
-      }
+      if (cmd === '/status' || cmd === '/read') { await this.refreshAll({ pullReply: true }); return; }
+      if (cmd === '/acc') { await this.approvePending(); return; }
       if (cmd === '/model') {
-        if (arg) {
-          await this.setModel(arg);
-        } else {
-          this.state.modelModalOpen = true;
-          this.render();
-        }
+        if (arg) await this.setModel(arg);
+        else { this.state.modelModalOpen = true; this.render(); }
         return;
       }
       if (cmd === '/new') {
@@ -390,7 +352,7 @@ class GeminiDesktopTuiApp {
       if (res.status === 'awaiting_approval') {
         this.state.approvalPending = true;
         const btns = (res.approval?.buttons || []).map((b) => b.label).join(', ');
-        this.pushMsg('system', `Approval required [${btns || 'Allow'}] — press Ctrl+A or type /acc.`, { level: 'warn' });
+        this.pushMsg('system', `Approval required [${btns || 'Allow'}] — press Ctrl+A or /acc.`, { level: 'warn' });
       } else if (res.reply) {
         this.state.approvalPending = false;
         this.pushMsg('assistant', res.reply, { model: this.state.currentModel });
@@ -410,7 +372,35 @@ class GeminiDesktopTuiApp {
       return;
     }
 
-    // Model modal controls
+    // Fuzzy Session Picker Modal
+    if (this.state.sessionModalOpen) {
+      const filtered = filterSessions(this.state.chats || [], this.state.sessionFilter);
+      if (key.name === 'escape') {
+        this.state.sessionModalOpen = false;
+        this.render();
+      } else if (key.ctrl && key.name === 'r') {
+        void this.refreshChats();
+      } else if (key.name === 'up' && filtered.length) {
+        this.state.sessionIdx = (this.state.sessionIdx - 1 + filtered.length) % filtered.length;
+        this.render();
+      } else if (key.name === 'down' && filtered.length) {
+        this.state.sessionIdx = (this.state.sessionIdx + 1) % filtered.length;
+        this.render();
+      } else if (key.name === 'return' && filtered[this.state.sessionIdx]) {
+        void this.switchChat(filtered[this.state.sessionIdx].title);
+      } else if (key.name === 'backspace') {
+        this.state.sessionFilter = [...this.state.sessionFilter].slice(0, -1).join('');
+        this.state.sessionIdx = 0;
+        this.render();
+      } else if (str && !key.ctrl && !key.meta && str >= ' ') {
+        this.state.sessionFilter += str;
+        this.state.sessionIdx = 0;
+        this.render();
+      }
+      return;
+    }
+
+    // Model Picker Modal
     if (this.state.modelModalOpen) {
       if (key.name === 'escape') {
         this.state.modelModalOpen = false;
@@ -429,10 +419,8 @@ class GeminiDesktopTuiApp {
     }
 
     // Global shortcuts
-    if (key.ctrl && key.name === 'b') {
-      this.state.sidebarOpen = !this.state.sidebarOpen;
-      this.state.focus = this.state.sidebarOpen ? 'sidebar' : 'input';
-      this.render();
+    if (key.ctrl && (key.name === 'p' || key.name === 'b')) {
+      this.openSessionModal();
       return;
     }
     if (key.ctrl && key.name === 'm') {
@@ -469,28 +457,6 @@ class GeminiDesktopTuiApp {
         this.state.input = picked.cmd + (picked.requiresArg ? ' ' : '');
         this.state.cursor = [...this.state.input].length;
         this.render();
-        return;
-      }
-      if (this.state.sidebarOpen) {
-        this.state.focus = this.state.focus === 'input' ? 'sidebar' : 'input';
-        this.render();
-      }
-      return;
-    }
-
-    // Sidebar navigation
-    if (this.state.focus === 'sidebar') {
-      if (key.name === 'escape') {
-        this.state.focus = 'input';
-        this.render();
-      } else if (key.name === 'up' && this.state.chats.length) {
-        this.state.sidebarIdx = Math.max(0, this.state.sidebarIdx - 1);
-        this.render();
-      } else if (key.name === 'down' && this.state.chats.length) {
-        this.state.sidebarIdx = Math.min(this.state.chats.length - 1, this.state.sidebarIdx + 1);
-        this.render();
-      } else if (key.name === 'return' && this.state.chats[this.state.sidebarIdx]) {
-        void this.switchChat(this.state.chats[this.state.sidebarIdx].title);
       }
       return;
     }
@@ -532,7 +498,7 @@ class GeminiDesktopTuiApp {
       if (matches.length) {
         this.state.slashIdx = (this.state.slashIdx - 1 + matches.length) % matches.length;
       } else {
-        this.state.scrollOffset += 2;
+        this.state.scrollOffset += 3;
       }
       this.render();
       return;
@@ -542,7 +508,7 @@ class GeminiDesktopTuiApp {
       if (matches.length) {
         this.state.slashIdx = (this.state.slashIdx + 1) % matches.length;
       } else {
-        this.state.scrollOffset = Math.max(0, this.state.scrollOffset - 2);
+        this.state.scrollOffset = Math.max(0, this.state.scrollOffset - 3);
       }
       this.render();
       return;
