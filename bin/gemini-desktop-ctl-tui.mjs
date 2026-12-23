@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * gemini-desktop-ctl-tui — OpenCode / Claude Code style full-screen TUI
- * plugin for gemini-desktop-ctl (v0.4.0).
+ * gemini-desktop-ctl-tui — Fast OpenCode / Claude Code style full-screen TUI
+ * plugin for gemini-desktop-ctl (v0.5.0).
  */
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { FastGeminiClient, LocalCacheStore } from '../src/fast-client.mjs';
 import {
   ANSI,
   MODELS,
@@ -18,35 +18,7 @@ import {
   resolveSlashCommand,
 } from '../src/render.mjs';
 
-const VERSION = '0.4.0';
-const GDC_BIN = process.env.GEMINI_CTL_BIN || path.join(os.homedir(), '.local', 'bin', 'gemini-desktop-ctl');
-
-function runGdc(args, timeoutMs = 45000, { restoreWindow = false } = {}) {
-  return new Promise((resolve, reject) => {
-    const env = {
-      ...process.env,
-      PATH: `/opt/homebrew/bin:${path.join(os.homedir(), '.local', 'bin')}:/usr/local/bin:/usr/bin:/bin`,
-      ...(restoreWindow ? { GEMINI_CTL_RESTORE_WINDOW: '1' } : {}),
-    };
-    execFile(
-      GDC_BIN,
-      args,
-      { encoding: 'utf8', timeout: timeoutMs, env, maxBuffer: 10 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          reject(new Error((stderr || stdout || err.message).trim()));
-          return;
-        }
-        resolve(stdout.trim());
-      }
-    );
-  });
-}
-
-async function runGdcJson(args, timeoutMs = 45000, opts = {}) {
-  const out = await runGdc([...args, '--json'], timeoutMs, opts);
-  return JSON.parse(out);
-}
+const VERSION = '0.5.0';
 
 function shortCwd() {
   const cwd = process.cwd();
@@ -55,7 +27,7 @@ function shortCwd() {
 }
 
 function printCliHelp() {
-  console.log(`Gemini Desktop TUI (v${VERSION}) — OpenCode / Claude Code style plugin for gemini-desktop-ctl
+  console.log(`Gemini Desktop TUI (v${VERSION}) — Fast OpenCode / Claude Code style plugin for gemini-desktop-ctl
 
 Usage:
   gemini-desktop-ctl tui
@@ -64,7 +36,7 @@ Usage:
 Shortcuts:
   Ctrl+P        Open fuzzy session picker (/resume)
   Ctrl+M        Open model picker (Helium / Neon / Carbon)
-  Ctrl+F        Toggle cross-Space --restore-window fallback
+  Ctrl+F        Toggle cross-Space auto-foreground fallback (ON by default)
   Ctrl+A        Approve pending Allow/Izinkan prompt
   Ctrl+R        Sync live session & history
   PgUp / PgDn   Scroll transcript
@@ -76,6 +48,9 @@ Slash commands:
 
 class GeminiDesktopTuiApp {
   constructor() {
+    const defaultRestore = process.env.GEMINI_CTL_RESTORE_WINDOW !== '0';
+    this.cache = new LocalCacheStore();
+    this.client = new FastGeminiClient({ restoreWindow: defaultRestore, maxElements: 200 });
     this.state = {
       connected: false,
       activeChat: 'Connecting…',
@@ -83,7 +58,7 @@ class GeminiDesktopTuiApp {
       cwd: shortCwd(),
       generating: false,
       approvalPending: false,
-      restoreWindow: process.env.GEMINI_CTL_RESTORE_WINDOW === '1',
+      restoreWindow: defaultRestore,
       busyLabel: 'Syncing',
       spinnerIdx: 0,
       chats: [],
@@ -100,10 +75,6 @@ class GeminiDesktopTuiApp {
     };
     this.spinTimer = null;
     this.exiting = false;
-  }
-
-  gdcOpts() {
-    return { restoreWindow: this.state.restoreWindow };
   }
 
   render() {
@@ -133,29 +104,19 @@ class GeminiDesktopTuiApp {
     this.render();
   }
 
-  _sidebarCachePath() {
-    return path.join(os.homedir(), '.config', 'gemini-desktop-ctl', 'sidebar-cache.json');
-  }
-
-  saveSidebarCache(chats) {
-    if (!Array.isArray(chats) || chats.length === 0) return;
-    try {
-      const p = this._sidebarCachePath();
-      fs.mkdirSync(path.dirname(p), { recursive: true });
-      fs.writeFileSync(p, JSON.stringify({ updatedAt: new Date().toISOString(), chats: chats.slice(0, 30) }, null, 2));
-    } catch {}
-  }
-
-  loadCachedSessions() {
-    try {
-      const p = this._sidebarCachePath();
-      if (!fs.existsSync(p)) return;
-      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
-      const list = Array.isArray(parsed.chats) ? parsed.chats : [];
-      if (list.length && this.state.chats.length === 0) {
-        this.state.chats = list.slice(0, 30);
+  loadCachedBootstrap() {
+    const cachedChats = this.cache.loadSidebar();
+    if (cachedChats.length && this.state.chats.length === 0) {
+      this.state.chats = cachedChats;
+      const active = cachedChats.find((c) => c.selected) || cachedChats[0];
+      if (active?.title) {
+        this.state.activeChat = active.title;
+        const cachedTurns = this.cache.loadSessionHistory(active.title);
+        if (cachedTurns.length && this.state.messages.length === 0) {
+          this.applyTurns(cachedTurns);
+        }
       }
-    } catch {}
+    }
   }
 
   applyTurns(turns) {
@@ -170,11 +131,14 @@ class GeminiDesktopTuiApp {
   }
 
   openSessionModal() {
-    this.loadCachedSessions();
+    const cachedChats = this.cache.loadSidebar();
+    if (cachedChats.length && this.state.chats.length === 0) {
+      this.state.chats = cachedChats;
+    }
     this.state.modelModalOpen = false;
     this.state.sessionModalOpen = true;
     this.state.sessionFilter = '';
-    const activeIdx = this.state.chats.findIndex((c) => c.selected);
+    const activeIdx = this.state.chats.findIndex((c) => c.selected || c.title === this.state.activeChat);
     this.state.sessionIdx = activeIdx >= 0 ? activeIdx : 0;
     this.render();
     void this.refreshChats();
@@ -183,9 +147,9 @@ class GeminiDesktopTuiApp {
   async refreshChats() {
     this.setBusy('Loading sessions');
     try {
-      const ch = await runGdcJson(['list-chats'], 45000, this.gdcOpts());
+      const ch = await this.client.listChatsFast();
       this.state.chats = (ch.chats || []).slice(0, 30);
-      this.saveSidebarCache(this.state.chats);
+      this.cache.saveSidebar(this.state.chats);
       const activeIdx = this.state.chats.findIndex((c) => c.selected);
       if (activeIdx >= 0) {
         this.state.activeChat = this.state.chats[activeIdx].title;
@@ -199,10 +163,10 @@ class GeminiDesktopTuiApp {
   }
 
   async refreshAll({ pullReply = true } = {}) {
-    this.loadCachedSessions();
-    this.setBusy('Syncing session');
+    this.loadCachedBootstrap();
+    this.setBusy('Syncing');
     try {
-      const st = await runGdcJson(['status', '--with-history'], 45000, this.gdcOpts());
+      const st = await this.client.syncSession();
       this.state.connected = true;
       this.state.activeChat = st.activeChat?.title || st.window?.title || 'Gemini Desktop';
       this.state.currentModel = st.currentModel || this.state.currentModel;
@@ -212,10 +176,11 @@ class GeminiDesktopTuiApp {
       if (mIdx >= 0) this.state.modelIdx = mIdx;
       if (Array.isArray(st.chats) && st.chats.length > 0) {
         this.state.chats = st.chats.slice(0, 30);
-        this.saveSidebarCache(this.state.chats);
+        this.cache.saveSidebar(this.state.chats);
       }
       if (pullReply && Array.isArray(st.turns) && st.turns.length > 0) {
         this.applyTurns(st.turns);
+        this.cache.saveSessionHistory(this.state.activeChat, st.turns);
       }
     } catch (err) {
       this.state.connected = false;
@@ -224,21 +189,35 @@ class GeminiDesktopTuiApp {
     this.setBusy(null);
   }
 
-  async switchChat(title) {
+  async switchChat(title, knownIndex = null) {
     this.state.sessionModalOpen = false;
-    this.setBusy('Switching session');
+    this.state.activeChat = title;
+
+    // 1. Instant (<5ms) cached history render if we have seen this session before
+    const cachedTurns = this.cache.loadSessionHistory(title);
+    if (cachedTurns.length > 0) {
+      this.applyTurns(cachedTurns);
+    }
+
+    // 2. Live fast in-process switch via direct elementIndex
+    this.setBusy('Switching');
     try {
-      const res = await runGdcJson(['switch-chat', title, '--with-history'], 90000, this.gdcOpts());
+      const chatObj = this.state.chats.find((c) => c.title.toLowerCase() === String(title).toLowerCase());
+      const idxToUse = knownIndex ?? chatObj?.index ?? null;
+      const res = await this.client.switchChatFast(title, idxToUse);
+      this.state.connected = true;
       this.state.activeChat = res.activeChat?.title || res.switchedTo || title;
       this.state.currentModel = res.currentModel || this.state.currentModel;
       this.state.generating = Boolean(res.generating);
       this.state.approvalPending = Boolean(res.approvalPending);
       if (Array.isArray(res.chats) && res.chats.length > 0) {
         this.state.chats = res.chats.slice(0, 30);
-        this.saveSidebarCache(this.state.chats);
+        this.cache.saveSidebar(this.state.chats);
       }
-      const loaded = this.applyTurns(res.turns);
-      if (!loaded) {
+      if (Array.isArray(res.turns) && res.turns.length > 0) {
+        this.applyTurns(res.turns);
+        this.cache.saveSessionHistory(this.state.activeChat, res.turns);
+      } else if (cachedTurns.length === 0) {
         this.state.messages = [];
         this.pushMsg('system', `Switched to "${this.state.activeChat}" (no visible messages yet)`);
       }
@@ -252,7 +231,7 @@ class GeminiDesktopTuiApp {
     this.state.modelModalOpen = false;
     this.setBusy(`Setting ${modelId}`);
     try {
-      const res = await runGdcJson(['set-model', modelId], 45000, this.gdcOpts());
+      const res = await this.client.runCliJson(['set-model', modelId], 45000);
       this.state.currentModel = res.currentModel || modelId;
       this.pushMsg('system', `Model switched to ${this.state.currentModel}`);
     } catch (err) {
@@ -264,7 +243,7 @@ class GeminiDesktopTuiApp {
   async approvePending() {
     this.setBusy('Approving');
     try {
-      const res = await runGdcJson(['approve', '--yes'], 45000, this.gdcOpts());
+      const res = await this.client.runCliJson(['approve', '--yes'], 45000);
       this.state.approvalPending = false;
       this.pushMsg('system', `Approved: ${res.clicked?.label || 'Allow'} in ${res.windowTitle || this.state.activeChat}`);
     } catch (err) {
@@ -275,12 +254,13 @@ class GeminiDesktopTuiApp {
 
   toggleForeground() {
     this.state.restoreWindow = !this.state.restoreWindow;
+    this.client.setRestoreWindow(this.state.restoreWindow);
     this.pushMsg(
       'system',
       this.state.restoreWindow
-        ? 'Cross-Space fallback ENABLED (--restore-window).'
-        : 'Cross-Space fallback DISABLED (silent background mode).',
-      { level: this.state.restoreWindow ? 'warn' : 'info' }
+        ? 'Cross-Space auto-foreground ENABLED (returns focus to Orca automatically).'
+        : 'Cross-Space auto-foreground DISABLED (strict background-only mode).',
+      { level: this.state.restoreWindow ? 'info' : 'warn' }
     );
   }
 
@@ -328,7 +308,7 @@ class GeminiDesktopTuiApp {
         this.pushMsg('user', arg);
         this.setBusy('Spawning task');
         try {
-          const res = await runGdcJson(['spawn', arg], 60000, this.gdcOpts());
+          const res = await this.client.runCliJson(['spawn', arg], 60000);
           this.state.activeChat = res.agent?.chatTitle || this.state.activeChat;
           this.pushMsg('system', `Started new Task session: ${this.state.activeChat}`);
         } catch (err) {
@@ -345,7 +325,7 @@ class GeminiDesktopTuiApp {
     this.pushMsg('user', line);
     this.setBusy('Waiting for Gemini');
     try {
-      const res = await runGdcJson(['send', '--wait', '--timeout', '180000', line], 200000, this.gdcOpts());
+      const res = await this.client.runCliJson(['send', '--wait', '--timeout', '180000', line], 200000);
       if (res.windowTitle) {
         this.state.activeChat = String(res.windowTitle).replace(/^Gemini\s+[—-]\s+/i, '').trim() || this.state.activeChat;
       }
@@ -387,7 +367,8 @@ class GeminiDesktopTuiApp {
         this.state.sessionIdx = (this.state.sessionIdx + 1) % filtered.length;
         this.render();
       } else if (key.name === 'return' && filtered[this.state.sessionIdx]) {
-        void this.switchChat(filtered[this.state.sessionIdx].title);
+        const picked = filtered[this.state.sessionIdx];
+        void this.switchChat(picked.title, picked.index ?? null);
       } else if (key.name === 'backspace') {
         this.state.sessionFilter = [...this.state.sessionFilter].slice(0, -1).join('');
         this.state.sessionIdx = 0;
@@ -552,7 +533,7 @@ class GeminiDesktopTuiApp {
     process.on('SIGINT', () => this.cleanupAndExit(0));
     process.on('SIGTERM', () => this.cleanupAndExit(0));
 
-    this.loadCachedSessions();
+    this.loadCachedBootstrap();
     this.render();
     await this.refreshAll({ pullReply: true });
   }
@@ -569,8 +550,9 @@ async function main() {
     process.exit(0);
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    const client = new FastGeminiClient({ restoreWindow: true, maxElements: 160 });
     try {
-      const st = await runGdcJson(['status'], 45000);
+      const st = await client.syncSession({ maxElements: 160 });
       console.log(`Gemini Desktop TUI v${VERSION} — ${st.activeChat?.title || 'Gemini'} (${st.currentModel || 'Neon'})`);
     } catch (err) {
       console.error(`Gemini Desktop TUI v${VERSION} — offline: ${formatGdcError(err)}`);

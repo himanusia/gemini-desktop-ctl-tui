@@ -14,7 +14,7 @@ import {
 test('TUI binary prints version and help cleanly', () => {
   const bin = path.resolve(import.meta.dirname, '../bin/gemini-desktop-ctl-tui.mjs');
   const ver = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /gemini-desktop-ctl-tui 0\.4\.0/);
+  assert.match(ver, /gemini-desktop-ctl-tui 0\.5\.0/);
   const help = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' });
   assert.match(help, /Ctrl\+P/);
   assert.match(help, /Ctrl\+M/);
@@ -78,4 +78,21 @@ test('renderFrame pins every row with zero newlines, centered layout, and sessio
   assert.match(plain, /Sessions \(1\)/);
   assert.match(plain, /Ringkasan Riwayat Percakapan/);
   assert.match(plain, /ctrl\+p sessions/);
+});
+
+import fs from 'node:fs';
+import os from 'node:os';
+import { LocalCacheStore } from '../src/fast-client.mjs';
+
+test('LocalCacheStore persists and loads per-session history cleanly', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gdc-tui-cache-'));
+  const store = new LocalCacheStore(tmp);
+  store.saveSessionHistory('Ringkasan Riwayat Percakapan', [
+    { role: 'user', text: 'Halo' },
+    { role: 'assistant', text: 'Halo juga' },
+  ]);
+  const loaded = store.loadSessionHistory('ringkasan riwayat percakapan');
+  assert.equal(loaded.length, 2);
+  assert.equal(loaded[1].text, 'Halo juga');
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
