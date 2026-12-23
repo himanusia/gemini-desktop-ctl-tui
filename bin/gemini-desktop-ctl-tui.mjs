@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const GDC_BIN = process.env.GEMINI_CTL_BIN || path.join(os.homedir(), '.local', 'bin', 'gemini-desktop-ctl');
 
 const C = {
@@ -72,17 +72,19 @@ async function main() {
   }
 
   let cachedChats = [];
+  console.log(`${C.bold}${C.cyan}Gemini Desktop TUI${C.reset} ${C.dim}(v${VERSION} via gemini-desktop-ctl)${C.reset} — connecting...`);
   try {
-    printStatusBanner(runGdcJson(['status'], 20000));
+    printStatusBanner(runGdcJson(['status'], 45000));
   } catch (err) {
-    console.error(`${C.red}Warning: could not connect to Gemini Desktop: ${err.message}${C.reset}`);
+    console.error(`${C.red}Disconnected from Gemini Desktop: ${err.message}${C.reset}`);
+    console.error(`${C.dim}Make sure Gemini Desktop is open, then type /status to retry or /quit to exit.${C.reset}`);
   }
   console.log(`${C.dim}Type a prompt to chat, or /help for commands.${C.reset}\n`);
 
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
-    prompt: `${C.magenta}gemini>${C.reset} `,
+    prompt: `${C.magenta}gemini-desktop>${C.reset} `,
   });
 
   rl.prompt();
@@ -102,9 +104,9 @@ async function main() {
       if (line === '/help') {
         printHelp();
       } else if (line === '/status') {
-        printStatusBanner(runGdcJson(['status'], 20000));
+        printStatusBanner(runGdcJson(['status'], 45000));
       } else if (line === '/chats') {
-        const res = runGdcJson(['list-chats'], 20000);
+        const res = runGdcJson(['list-chats'], 45000);
         cachedChats = res.chats || [];
         cachedChats.slice(0, 20).forEach((c, i) => {
           const mark = c.selected ? `${C.green}*${C.reset}` : ' ';
@@ -120,7 +122,7 @@ async function main() {
         const res = runGdcJson(['switch-chat', target], 30000);
         console.log(`${C.green}Switched to:${C.reset} ${res.switchedTo}`);
       } else if (line === '/read') {
-        const res = runGdcJson(['read-reply'], 20000);
+        const res = runGdcJson(['read-reply'], 45000);
         console.log(`\n${res.reply?.text || '(no assistant reply found)'}\n`);
       } else if (line === '/acc') {
         const res = runGdcJson(['approve', '--yes'], 30000);
@@ -128,13 +130,13 @@ async function main() {
       } else if (line === '/model' || line.startsWith('/model ')) {
         const name = line.slice(6).trim();
         if (!name) {
-          const res = runGdcJson(['list-models'], 25000);
+          const res = runGdcJson(['list-models'], 45000);
           console.log(`Current: ${C.bold}${res.currentModel}${C.reset}`);
           for (const m of res.models || []) {
             console.log(` ${m.selected ? '*' : ' '} ${m.name} — ${m.description}`);
           }
         } else {
-          const res = runGdcJson(['set-model', name], 25000);
+          const res = runGdcJson(['set-model', name], 45000);
           console.log(`${C.green}Model set to:${C.reset} ${res.currentModel}`);
         }
       } else if (line.startsWith('/new ')) {
