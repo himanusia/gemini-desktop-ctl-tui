@@ -13,7 +13,7 @@ import {
 test('TUI binary prints version and help cleanly', () => {
   const bin = path.resolve(import.meta.dirname, '../bin/gemini-desktop-ctl-tui.mjs');
   const ver = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /gemini-desktop-ctl-tui 0\.3\.1/);
+  assert.match(ver, /gemini-desktop-ctl-tui 0\.3\.2/);
   const help = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' });
   assert.match(help, /Ctrl\+B/);
   assert.match(help, /Ctrl\+M/);

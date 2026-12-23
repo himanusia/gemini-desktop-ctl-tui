@@ -495,7 +495,7 @@ export function renderFrame(state, cols = 100, rows = 30) {
   const allTranscriptLines = [];
   if (!state.messages || state.messages.length === 0) {
     allTranscriptLines.push('');
-    allTranscriptLines.push(`  ${ANSI.bold}${THEME.blue}✦ Gemini Desktop TUI${ANSI.reset} ${THEME.muted}v0.3.1${ANSI.reset}`);
+    allTranscriptLines.push(`  ${ANSI.bold}${THEME.blue}✦ Gemini Desktop TUI${ANSI.reset} ${THEME.muted}v0.3.2${ANSI.reset}`);
     allTranscriptLines.push(`  ${THEME.subtext}Connected directly to your macOS Gemini Desktop app via gemini-desktop-ctl.${ANSI.reset}`);
     allTranscriptLines.push('');
     allTranscriptLines.push(`  ${THEME.muted}• Type any message below and press Enter to chat${ANSI.reset}`);

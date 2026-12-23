@@ -17,7 +17,7 @@ import {
   resolveSlashCommand,
 } from '../src/render.mjs';
 
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const GDC_BIN = process.env.GEMINI_CTL_BIN || path.join(os.homedir(), '.local', 'bin', 'gemini-desktop-ctl');
 
 function runGdc(args, timeoutMs = 45000, { restoreWindow = false } = {}) {
@@ -135,31 +135,41 @@ class GeminiDesktopTuiApp {
     this.render();
   }
 
+  _sidebarCachePath() {
+    return path.join(os.homedir(), '.config', 'gemini-desktop-ctl', 'sidebar-cache.json');
+  }
+
+  saveSidebarCache(chats) {
+    if (!Array.isArray(chats) || chats.length === 0) return;
+    try {
+      const p = this._sidebarCachePath();
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, JSON.stringify({ updatedAt: new Date().toISOString(), chats: chats.slice(0, 30) }, null, 2));
+    } catch {}
+  }
+
   loadCachedSessions() {
-    const seen = new Set();
-    const cached = [];
-    const cfgDir = path.join(os.homedir(), '.config', 'gemini-desktop-ctl');
-    for (const file of ['acp-sessions.json', 'agents.json']) {
-      try {
-        const p = path.join(cfgDir, file);
-        if (!fs.existsSync(p)) continue;
-        const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
-        const list = parsed.sessions
-          ? Object.values(parsed.sessions)
-          : parsed.agents
-          ? Object.values(parsed.agents)
-          : [];
-        for (const item of list) {
-          const title = item.chatTitle || item.title;
-          if (!title || seen.has(title.toLowerCase())) continue;
-          seen.add(title.toLowerCase());
-          cached.push({ title, selected: false, inProgress: item.status === 'running' });
-        }
-      } catch {}
-    }
-    if (cached.length && this.state.chats.length === 0) {
-      this.state.chats = cached.slice(0, 30);
-    }
+    try {
+      const p = this._sidebarCachePath();
+      if (!fs.existsSync(p)) return;
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const list = Array.isArray(parsed.chats) ? parsed.chats : [];
+      if (list.length && this.state.chats.length === 0) {
+        this.state.chats = list.slice(0, 30);
+      }
+    } catch {}
+  }
+
+  applyTurns(turns) {
+    if (!Array.isArray(turns) || turns.length === 0) return false;
+    this.state.messages = turns.map((t) => ({
+      role: t.role === 'user' ? 'user' : 'assistant',
+      text: String(t.text || ''),
+      model: t.role === 'assistant' ? this.state.currentModel : undefined,
+      time: '',
+    }));
+    this.state.scrollOffset = 0;
+    return true;
   }
 
   async refreshChats() {
@@ -167,6 +177,7 @@ class GeminiDesktopTuiApp {
     try {
       const ch = await runGdcJson(['list-chats'], 45000, this.gdcOpts());
       this.state.chats = (ch.chats || []).slice(0, 30);
+      this.saveSidebarCache(this.state.chats);
       const activeIdx = this.state.chats.findIndex((c) => c.selected);
       if (activeIdx >= 0) {
         this.state.sidebarIdx = activeIdx;
@@ -179,11 +190,11 @@ class GeminiDesktopTuiApp {
     this.setBusy(null);
   }
 
-  async refreshAll({ pullReply = false, includeChats = false } = {}) {
+  async refreshAll({ pullReply = true } = {}) {
     this.loadCachedSessions();
-    this.setBusy('Syncing status');
+    this.setBusy('Syncing session');
     try {
-      const st = await runGdcJson(['status'], 45000, this.gdcOpts());
+      const st = await runGdcJson(['status', '--with-history'], 45000, this.gdcOpts());
       this.state.connected = true;
       this.state.activeChat = st.activeChat?.title || st.window?.title || 'Gemini Desktop';
       this.state.currentModel = st.currentModel || this.state.currentModel;
@@ -191,49 +202,42 @@ class GeminiDesktopTuiApp {
       this.state.approvalPending = Boolean(st.approvalPending);
       const mIdx = MODELS.findIndex((m) => m.id === String(this.state.currentModel).toLowerCase());
       if (mIdx >= 0) this.state.modelIdx = mIdx;
-      if (this.state.activeChat && !this.state.chats.some((c) => c.title === this.state.activeChat)) {
-        this.state.chats.unshift({ title: this.state.activeChat, selected: true, inProgress: this.state.generating });
+      if (Array.isArray(st.chats) && st.chats.length > 0) {
+        this.state.chats = st.chats.slice(0, 30);
+        this.saveSidebarCache(this.state.chats);
+        const activeIdx = this.state.chats.findIndex((c) => c.selected);
+        if (activeIdx >= 0) this.state.sidebarIdx = activeIdx;
+      }
+      if (pullReply && Array.isArray(st.turns) && st.turns.length > 0) {
+        this.applyTurns(st.turns);
       }
     } catch (err) {
       this.state.connected = false;
       this.pushMsg('system', `Could not connect to Gemini Desktop: ${formatGdcError(err)}`, { level: 'error' });
     }
-
-    if (includeChats) {
-      try {
-        const ch = await runGdcJson(['list-chats'], 45000, this.gdcOpts());
-        this.state.chats = (ch.chats || []).slice(0, 30);
-        const activeIdx = this.state.chats.findIndex((c) => c.selected);
-        if (activeIdx >= 0) this.state.sidebarIdx = activeIdx;
-      } catch {}
-    }
-
-    if (pullReply && this.state.connected) {
-      try {
-        const rep = await runGdcJson(['read-reply'], 45000, this.gdcOpts());
-        if (rep?.reply?.text) {
-          this.pushMsg('assistant', rep.reply.text, { model: this.state.currentModel });
-        }
-      } catch {}
-    }
-
     this.setBusy(null);
   }
 
   async switchChat(title) {
     this.setBusy('Switching chat');
     try {
-      const res = await runGdcJson(['switch-chat', title], 45000, this.gdcOpts());
-      this.state.activeChat = res.switchedTo || title;
+      const res = await runGdcJson(['switch-chat', title, '--with-history'], 90000, this.gdcOpts());
+      this.state.activeChat = res.activeChat?.title || res.switchedTo || title;
+      this.state.currentModel = res.currentModel || this.state.currentModel;
+      this.state.generating = Boolean(res.generating);
+      this.state.approvalPending = Boolean(res.approvalPending);
       this.state.focus = 'input';
-      this.state.messages = [];
-      this.pushMsg('system', `Switched to "${this.state.activeChat}"`);
-      const rep = await runGdcJson(['read-reply'], 45000, this.gdcOpts()).catch(() => null);
-      if (rep?.reply?.text) {
-        this.pushMsg('assistant', rep.reply.text, { model: this.state.currentModel });
+      if (Array.isArray(res.chats) && res.chats.length > 0) {
+        this.state.chats = res.chats.slice(0, 30);
+        this.saveSidebarCache(this.state.chats);
+        const activeIdx = this.state.chats.findIndex((c) => c.selected);
+        if (activeIdx >= 0) this.state.sidebarIdx = activeIdx;
       }
-      const ch = await runGdcJson(['list-chats'], 45000, this.gdcOpts()).catch(() => null);
-      if (ch?.chats) this.state.chats = ch.chats.slice(0, 30);
+      const loaded = this.applyTurns(res.turns);
+      if (!loaded) {
+        this.state.messages = [];
+        this.pushMsg('system', `Switched to "${this.state.activeChat}" (no visible messages yet)`);
+      }
     } catch (err) {
       this.pushMsg('system', `Failed to switch chat: ${formatGdcError(err)}`, { level: 'error' });
     }
@@ -445,7 +449,7 @@ class GeminiDesktopTuiApp {
       return;
     }
     if (key.ctrl && key.name === 'r') {
-      void this.refreshAll({ pullReply: false, includeChats: this.state.sidebarOpen });
+      void this.refreshAll({ pullReply: true });
       return;
     }
     if (key.name === 'pageup') {
@@ -584,7 +588,7 @@ class GeminiDesktopTuiApp {
 
     this.loadCachedSessions();
     this.render();
-    await this.refreshAll({ pullReply: false, includeChats: false });
+    await this.refreshAll({ pullReply: true });
   }
 }
 
