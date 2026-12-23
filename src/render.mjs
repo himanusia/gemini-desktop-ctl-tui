@@ -1,6 +1,6 @@
 /**
  * OpenCode / Claude Code style full-screen ANSI 24-bit renderer (Catppuccin Mocha)
- * for gemini-desktop-ctl-tui v0.6.0. Zero external dependencies.
+ * for gemini-desktop-ctl-tui v0.6.1. Zero external dependencies.
  */
 
 const ESC = '\x1b[';
@@ -514,7 +514,7 @@ export function renderFrame(state, cols = 100, rows = 30) {
 
   // 4. Minimal bottom status bar (Row H)
   const sessionsCount = (state.chats || []).length;
-  const footLeft = ` ${THEME.muted}gemini-desktop-ctl-tui v0.6.0${sessionsCount ? ` · ${sessionsCount} sessions` : ''}`;
+  const footLeft = ` ${THEME.muted}gemini-desktop-ctl-tui v0.6.1${sessionsCount ? ` · ${sessionsCount} sessions` : ''}`;
   const footRight = `${THEME.muted}ctrl+p sessions · ctrl+m model · ctrl+f fg${state.restoreWindow ? '(on)' : ''} · ctrl+r sync · ctrl+c quit `;
   const footGap = Math.max(1, W - visibleLen(footLeft) - visibleLen(footRight));
   const footerLine = `${THEME.bgMantle}${footLeft}${' '.repeat(footGap)}${footRight}${ANSI.reset}`;

@@ -1,11 +1,12 @@
 {
   "name": "gemini-desktop-ctl-tui",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Fast OpenCode / Claude Code style full-screen TUI plugin for gemini-desktop-ctl",
   "type": "module",
   "license": "MIT",
   "bin": {
-    "gemini-desktop-ctl-tui": "./bin/gemini-desktop-ctl-tui.mjs"
+    "gemini-desktop-ctl-tui": "./bin/gemini-desktop-ctl-tui.mjs",
+    "gemini-oneshot": "./bin/gemini-oneshot.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"

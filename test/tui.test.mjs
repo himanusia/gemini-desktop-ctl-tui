@@ -14,7 +14,7 @@ import {
 test('TUI binary prints version and help cleanly', () => {
   const bin = path.resolve(import.meta.dirname, '../bin/gemini-desktop-ctl-tui.mjs');
   const ver = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /gemini-desktop-ctl-tui 0\.6\.0/);
+  assert.match(ver, /gemini-desktop-ctl-tui 0\.6\.1/);
   const help = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' });
   assert.match(help, /Ctrl\+P/);
   assert.match(help, /Ctrl\+M/);
@@ -207,4 +207,11 @@ test('renderFrame renders Approval Modal, Question Picker Modal, and Error Banne
   assert.ok(errFrame.includes('Session ended unexpectedly'));
   assert.ok(errFrame.includes('/retry'));
   assert.ok(!errFrame.includes('\n'));
+});
+
+
+test('gemini-oneshot prints help cleanly for headless -p subagent usage', () => {
+  const help = execFileSync(process.execPath, [path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'gemini-oneshot.mjs'), '--help'], { encoding: 'utf8' });
+  assert.match(help, /Usage: gemini -p/);
+  assert.match(help, /--tg-confirm/);
 });

@@ -27,7 +27,7 @@ import {
   resolveSlashCommand,
 } from '../src/render.mjs';
 
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 
 function shortCwd() {
   const cwd = process.cwd();
@@ -78,6 +78,7 @@ class GeminiDesktopTuiApp {
     this.state = {
       connected: false,
       activeChat: 'Connecting…',
+      pinnedChat: null,
       currentModel: 'Neon',
       cwd: shortCwd(),
       generating: false,
@@ -186,9 +187,44 @@ class GeminiDesktopTuiApp {
   _applySnapshotState(st, { pullReply = true, isBackgroundPoll = false } = {}) {
     const wasGenerating = this.state.generating;
     const prevChats = this.state.chats || [];
+    const liveTitle = st.activeChat?.title || st.window?.title || this.state.activeChat || 'Gemini Desktop';
 
     this.state.connected = true;
-    this.state.activeChat = st.activeChat?.title || st.window?.title || this.state.activeChat || 'Gemini Desktop';
+
+    // Multi-TUI isolation: if this TUI tab is pinned to a specific session and another
+    // TUI tab or subagent switched Gemini Desktop to a different chat, update sidebar
+    // status only without overwriting this tab's pinned transcript!
+    if (
+      isBackgroundPoll &&
+      this.state.pinnedChat &&
+      liveTitle &&
+      liveTitle.toLowerCase() !== this.state.pinnedChat.toLowerCase()
+    ) {
+      if (Array.isArray(st.chats) && st.chats.length > 0) {
+        const pinnedEntry = st.chats.find((c) => c.title.toLowerCase() === this.state.pinnedChat.toLowerCase());
+        const nowGenerating = Boolean(pinnedEntry?.inProgress);
+        if (wasGenerating && !nowGenerating) {
+          this.state.generating = false;
+          this.showToast(`✓ Pinned session "${this.state.pinnedChat}" finished`, 'info', 6000);
+          void this.notifier.notifyState('done', {
+            chatTitle: this.state.pinnedChat,
+            message: `Finished: ${this.state.pinnedChat}`,
+            force: true,
+          });
+        } else {
+          this.state.generating = nowGenerating;
+        }
+        this.state.chats = st.chats.slice(0, 30);
+        this.cache.saveSidebar(this.state.chats);
+      }
+      this._scheduleNextPoll();
+      return;
+    }
+
+    this.state.activeChat = liveTitle;
+    if (!this.state.pinnedChat && liveTitle && liveTitle !== 'Connecting…') {
+      this.state.pinnedChat = liveTitle;
+    }
     this.state.currentModel = st.currentModel || this.state.currentModel;
     this.state.generating = Boolean(st.generating);
     this.state.stopButton = st.stopButton || null;
@@ -370,6 +406,7 @@ class GeminiDesktopTuiApp {
   async switchChat(title, knownIndex = null) {
     this.state.sessionModalOpen = false;
     this.state.activeChat = title;
+    this.state.pinnedChat = title;
 
     const cachedTurns = this.cache.loadSessionHistory(title);
     if (cachedTurns.length > 0) {
@@ -600,6 +637,7 @@ class GeminiDesktopTuiApp {
         try {
           const res = await this.client.runCliJson(['spawn', arg], 60000);
           this.state.activeChat = res.agent?.chatTitle || this.state.activeChat;
+          this.state.pinnedChat = this.state.activeChat;
           this.pushMsg('system', `Started new Task session: ${this.state.activeChat}`);
         } catch (err) {
           this.pushMsg('system', `Spawn failed: ${formatGdcError(err)}`, { level: 'error' });
@@ -620,6 +658,14 @@ class GeminiDesktopTuiApp {
     this.setBusy('Waiting for Gemini');
     void this.notifier.notifyState('working', { chatTitle: this.state.activeChat, message: line, force: true });
     try {
+      if (this.state.pinnedChat) {
+        const quick = await this.client.listChatsFast().catch(() => null);
+        const curSelected = quick?.chats?.find((c) => c.selected)?.title;
+        if (curSelected && curSelected.toLowerCase() !== this.state.pinnedChat.toLowerCase()) {
+          const target = quick.chats.find((c) => c.title.toLowerCase() === this.state.pinnedChat.toLowerCase());
+          await this.client.switchChatFast(this.state.pinnedChat, target?.index ?? null);
+        }
+      }
       const res = await this.client.runCliJson(['send', '--wait', '--timeout', '180000', line], 200000);
       if (res.windowTitle) {
         this.state.activeChat = String(res.windowTitle).replace(/^Gemini\s+[—-]\s+/i, '').trim() || this.state.activeChat;
