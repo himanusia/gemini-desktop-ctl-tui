@@ -994,16 +994,21 @@ export function renderFrame(state, cols = 100, rows = 30) {
 
   // 9. Optional Centered Interactive Question Picker Modal (ask_question)
   if (state.questionModalOpen && state.question?.pending) {
-    const modalW = Math.min(74, W - 4);
+    const modalW = Math.min(76, W - 4);
     const opts = state.question.options || [];
+    const isMulti = Boolean(state.question.multiSelect);
+    const hasFreeText = Boolean(state.question.freeTextField);
+    const hasClose = Boolean(state.question.closeButton);
+    const pickedSet = new Set(Array.isArray(state.questionSelectedIndices) ? state.questionSelectedIndices : []);
     const qLines = wrapPlain(state.question.question || 'Select an option:', modalW - 6).slice(0, 3);
     const listH = Math.min(8, Math.max(2, opts.length));
-    const modalH = qLines.length + listH + 6;
+    const extraRows = (state.questionFreeTextMode || hasFreeText) ? 2 : 0;
+    const modalH = qLines.length + listH + extraRows + 6;
     const topRow = Math.max(2, Math.floor((H - modalH) / 2));
     const leftCol = Math.max(2, Math.floor((W - modalW) / 2));
     const mLines = [];
 
-    const titleStr = ' ? Gemini Question ';
+    const titleStr = isMulti ? ' ? Gemini Question (Multi-select) ' : ' ? Gemini Question ';
     mLines.push(`${THEME.peach}╭─${ANSI.bold}${THEME.peach}${titleStr}${ANSI.reset}${THEME.peach}${'─'.repeat(Math.max(0, modalW - 3 - titleStr.length))}╮${ANSI.reset}`);
     for (const ql of qLines) {
       mLines.push(`${THEME.peach}│${THEME.bgMantle}${fitAnsi(`  ${THEME.text}${ql}`, modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
@@ -1011,14 +1016,34 @@ export function renderFrame(state, cols = 100, rows = 30) {
     mLines.push(`${THEME.peach}├${'─'.repeat(modalW - 2)}┤${ANSI.reset}`);
     const selIdx = Math.min(Math.max(0, state.questionIdx || 0), Math.max(0, opts.length - 1));
     opts.slice(0, listH).forEach((opt, idx) => {
-      const isSel = idx === selIdx;
+      const isSel = !state.questionFreeTextMode && idx === selIdx;
       const bg = isSel ? THEME.bgSurfaceHi : THEME.bgMantle;
       const ptr = isSel ? `${THEME.peach}▸ ` : '  ';
-      const check = opt.selected ? `${THEME.green}● ` : `${THEME.muted}○ `;
-      const row = ` ${ptr}${check}${THEME.text}${truncatePlain(opt.label, modalW - 10)}`;
+      const checked = isMulti ? pickedSet.has(opt.index) : Boolean(opt.selected);
+      const marker = isMulti
+        ? (checked ? `${THEME.green}[x] ` : `${THEME.muted}[ ] `)
+        : (checked ? `${THEME.green}● ` : `${THEME.muted}○ `);
+      const row = ` ${ptr}${marker}${THEME.text}${truncatePlain(opt.label, modalW - 12)}`;
       mLines.push(`${THEME.peach}│${bg}${fitAnsi(row, modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
     });
-    mLines.push(`${THEME.peach}│${THEME.bgMantle}${THEME.muted}${fitAnsi('  ↑/↓ Navigate · Enter Choose · Esc Close & type custom reply', modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
+    if (state.questionFreeTextMode || hasFreeText) {
+      mLines.push(`${THEME.peach}├${'─'.repeat(modalW - 2)}┤${ANSI.reset}`);
+      const ftBg = state.questionFreeTextMode ? THEME.bgSurfaceHi : THEME.bgMantle;
+      const ftText = state.questionFreeTextMode
+        ? `${THEME.peach}▸ ${THEME.text}Custom: ${state.questionFreeText || ''}${THEME.peach}▎`
+        : `  ${THEME.muted}[T] ${state.question.freeTextField?.label || 'Add something else'}`;
+      mLines.push(`${THEME.peach}│${ftBg}${fitAnsi(` ${ftText}`, modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
+    }
+    const hints = state.questionFreeTextMode
+      ? 'Enter Submit custom answer · Esc Back to options'
+      : [
+          '↑/↓ Nav',
+          isMulti ? 'Space Toggle · Enter Submit' : 'Enter Choose',
+          hasFreeText ? 'T Custom' : null,
+          hasClose ? 'X Close card' : null,
+          'Esc Hide',
+        ].filter(Boolean).join(' · ');
+    mLines.push(`${THEME.peach}│${THEME.bgMantle}${THEME.muted}${fitAnsi(`  ${hints}`, modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
     mLines.push(`${THEME.peach}╰${'─'.repeat(modalW - 2)}╯${ANSI.reset}`);
     mLines.forEach((ln, idx) => {
       frame += ANSI.moveTo(topRow + idx, leftCol) + ln;

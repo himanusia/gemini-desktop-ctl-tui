@@ -256,12 +256,37 @@ export class FastGeminiClient {
     throw new Error('In-process backend unavailable for retry.');
   }
 
-  async answerQuestion({ optionIndex, submitIndex = null } = {}) {
+  async answerQuestion({
+    optionIndex = null,
+    optionIndices = null,
+    submitIndex = null,
+    freeText = null,
+    freeTextIndex = null,
+  } = {}) {
     if (await this._ensureInProcess()) {
-      if (optionIndex != null) {
-        await this._clickWithSmartForeground(optionIndex);
-        await sleep(180);
+      if (freeText != null && String(freeText).trim() && freeTextIndex != null) {
+        let filled = false;
+        try {
+          await this._backend.setValue(freeTextIndex, String(freeText));
+          await sleep(180);
+          filled = true;
+        } catch {}
+        if (!filled) {
+          await this._clickWithSmartForeground(freeTextIndex);
+          await sleep(180);
+          await this._backend.pasteText(String(freeText));
+          await sleep(200);
+        }
+      } else {
+        const targets = Array.isArray(optionIndices) && optionIndices.length > 0
+          ? optionIndices
+          : (optionIndex != null ? [optionIndex] : []);
+        for (const idx of targets) {
+          await this._clickWithSmartForeground(idx);
+          await sleep(150);
+        }
       }
+
       if (submitIndex != null) {
         try {
           await this._clickWithSmartForeground(submitIndex);
@@ -269,10 +294,27 @@ export class FastGeminiClient {
         } catch (err) {
           if (!isStaleElementError(err)) throw err;
         }
+      } else if (freeText != null && String(freeText).trim()) {
+        try {
+          await this._backend.pressKey('Return');
+          await sleep(220);
+        } catch {}
       }
       return this.syncSession({ maxElements: this.maxElements });
     }
     throw new Error('In-process backend unavailable for answering question.');
+  }
+
+  async closeQuestion(closeIndex) {
+    if (closeIndex == null) {
+      return { ok: false, closed: false, reason: 'no_close_button' };
+    }
+    if (await this._ensureInProcess()) {
+      await this._clickWithSmartForeground(closeIndex);
+      await sleep(220);
+      return this.syncSession({ maxElements: this.maxElements });
+    }
+    throw new Error('In-process backend unavailable for closing question.');
   }
 
   async switchChatFast(title, knownIndex = null) {

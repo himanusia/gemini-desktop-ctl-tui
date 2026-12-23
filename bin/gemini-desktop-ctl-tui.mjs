@@ -88,9 +88,12 @@ class GeminiDesktopTuiApp {
       approvalModalOpen: false,
       approvalIdx: 0,
       questionPending: false,
-      question: { pending: false, question: null, multiSelect: false, options: [], submitButton: null },
+      question: { pending: false, question: null, multiSelect: false, options: [], submitButton: null, freeTextField: null, closeButton: null },
       questionModalOpen: false,
       questionIdx: 0,
+      questionSelectedIndices: [],
+      questionFreeTextMode: false,
+      questionFreeText: '',
       sessionError: { hasError: false, message: null, retryButton: null, goBackButton: null },
       toast: null,
       attachedFileHint: null,
@@ -286,6 +289,11 @@ class GeminiDesktopTuiApp {
       if (qSig !== this.lastQuestionSig) {
         this.lastQuestionSig = qSig;
         this.state.questionIdx = 0;
+        this.state.questionSelectedIndices = (this.state.question.options || [])
+          .filter((o) => o.selected)
+          .map((o) => o.index);
+        this.state.questionFreeTextMode = false;
+        this.state.questionFreeText = '';
         if (!this.state.sessionModalOpen && !this.state.modelModalOpen) {
           this.state.questionModalOpen = true;
         }
@@ -297,6 +305,9 @@ class GeminiDesktopTuiApp {
     } else if (!this.state.questionPending) {
       this.lastQuestionSig = '';
       this.state.questionModalOpen = false;
+      this.state.questionSelectedIndices = [];
+      this.state.questionFreeTextMode = false;
+      this.state.questionFreeText = '';
     }
 
     if (this.state.sessionError.hasError) {
@@ -504,20 +515,85 @@ class GeminiDesktopTuiApp {
   async executeQuestionChoice(opt) {
     if (!opt) return;
     this.state.questionModalOpen = false;
+    this.state.questionFreeTextMode = false;
     this.actionInFlight = true;
     this.setBusy('Submitting choice');
     try {
+      const isMulti = Boolean(this.state.question?.multiSelect);
+      const selectedIndices = isMulti ? [...(this.state.questionSelectedIndices || [])] : [];
+      const targets = isMulti
+        ? (selectedIndices.length > 0 ? selectedIndices : [opt.index])
+        : [opt.index];
       const st = await this.client.answerQuestion({
-        optionIndex: opt.index,
+        optionIndices: targets,
         submitIndex: this.state.question?.submitButton?.index ?? null,
       });
-      this.showToast(`✓ Selected "${opt.label}"`, 'info');
+      const label = targets.length > 1 ? `${targets.length} options` : `"${opt.label}"`;
+      this.showToast(`✓ Submitted ${label}`, 'info');
+      this.state.questionSelectedIndices = [];
       this._applySnapshotState(st, { pullReply: true });
       if (this.state.generating) {
         void this.notifier.notifyState('working', { chatTitle: this.state.activeChat, force: true });
       }
     } catch (err) {
       this.pushMsg('system', `Failed to select option: ${formatGdcError(err)}`, { level: 'error' });
+    } finally {
+      this.actionInFlight = false;
+      this.setBusy(null);
+    }
+  }
+
+  async executeQuestionFreeText(text) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    const ftIdx = this.state.question?.freeTextField?.index ?? null;
+    if (ftIdx == null) {
+      this.showToast('No custom text field available in this question card', 'warn');
+      return;
+    }
+    this.state.questionModalOpen = false;
+    this.state.questionFreeTextMode = false;
+    this.state.questionFreeText = '';
+    this.actionInFlight = true;
+    this.setBusy('Submitting answer');
+    try {
+      const st = await this.client.answerQuestion({
+        freeText: clean,
+        freeTextIndex: ftIdx,
+        submitIndex: this.state.question?.submitButton?.index ?? null,
+      });
+      this.showToast(`✓ Submitted "${clean.slice(0, 32)}"`, 'info');
+      this._applySnapshotState(st, { pullReply: true });
+      if (this.state.generating) {
+        void this.notifier.notifyState('working', { chatTitle: this.state.activeChat, force: true });
+      }
+    } catch (err) {
+      this.pushMsg('system', `Failed to submit custom answer: ${formatGdcError(err)}`, { level: 'error' });
+    } finally {
+      this.actionInFlight = false;
+      this.setBusy(null);
+    }
+  }
+
+  async executeCloseQuestion() {
+    const closeIdx = this.state.question?.closeButton?.index ?? null;
+    if (closeIdx == null) {
+      this.state.questionModalOpen = false;
+      this.render();
+      return;
+    }
+    this.state.questionModalOpen = false;
+    this.state.questionFreeTextMode = false;
+    this.state.questionFreeText = '';
+    this.actionInFlight = true;
+    this.setBusy('Closing question');
+    try {
+      const st = await this.client.closeQuestion(closeIdx);
+      this.lastQuestionSig = '';
+      this.showToast('✓ Closed question card in Gemini Desktop', 'info');
+      this._applySnapshotState(st, { pullReply: true });
+    } catch (err) {
+      this.pushMsg('system', `Failed to close question card: ${formatGdcError(err)}`, { level: 'error' });
     } finally {
       this.actionInFlight = false;
       this.setBusy(null);
@@ -746,8 +822,35 @@ class GeminiDesktopTuiApp {
     // Interactive Question Picker Modal
     if (this.state.questionModalOpen && this.state.question?.pending) {
       const opts = this.state.question.options || [];
+      if (this.state.questionFreeTextMode) {
+        if (key.name === 'escape') {
+          this.state.questionFreeTextMode = false;
+          this.render();
+        } else if (key.name === 'return') {
+          void this.executeQuestionFreeText(this.state.questionFreeText);
+        } else if (key.name === 'backspace') {
+          this.state.questionFreeText = [...this.state.questionFreeText].slice(0, -1).join('');
+          this.render();
+        } else if (str && !key.ctrl && !key.meta && str >= ' ') {
+          this.state.questionFreeText += str;
+          this.render();
+        }
+        return;
+      }
       if (key.name === 'escape') {
         this.state.questionModalOpen = false;
+        this.render();
+      } else if (str && /^[xXcC]$/.test(str) && this.state.question.closeButton) {
+        void this.executeCloseQuestion();
+      } else if (str && /^[tT]$/.test(str) && this.state.question.freeTextField) {
+        this.state.questionFreeTextMode = true;
+        this.render();
+      } else if (key.name === 'space' && this.state.question.multiSelect && opts[this.state.questionIdx]) {
+        const idx = opts[this.state.questionIdx].index;
+        const set = new Set(this.state.questionSelectedIndices || []);
+        if (set.has(idx)) set.delete(idx);
+        else set.add(idx);
+        this.state.questionSelectedIndices = [...set];
         this.render();
       } else if (key.name === 'up' && opts.length) {
         this.state.questionIdx = (this.state.questionIdx - 1 + opts.length) % opts.length;
