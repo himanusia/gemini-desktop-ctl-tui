@@ -1,17 +1,16 @@
 {
   "name": "gemini-desktop-ctl-tui",
-  "version": "0.2.0",
-  "description": "Standalone interactive Terminal UI (TUI) plugin for gemini-desktop-ctl — chat with Gemini Desktop from Orca terminals, macOS Terminal, tmux, or SSH.",
+  "version": "0.3.0",
+  "description": "Full-screen OpenCode / Claude Code style interactive TUI plugin for gemini-desktop-ctl",
   "type": "module",
   "license": "MIT",
   "bin": {
     "gemini-desktop-ctl-tui": "./bin/gemini-desktop-ctl-tui.mjs"
   },
   "scripts": {
-    "start": "node ./bin/gemini-desktop-ctl-tui.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20"
   }
 }
