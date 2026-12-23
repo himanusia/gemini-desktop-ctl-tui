@@ -17,6 +17,8 @@ export const ANSI = {
   bold: '\x1b[1m',
   dim: '\x1b[2m',
   italic: '\x1b[3m',
+  underline: '\x1b[4m',
+  strike: '\x1b[9m',
   fg: (r, g, b) => `\x1b[38;2;${r};${g};${b}m`,
   bg: (r, g, b) => `\x1b[48;2;${r};${g};${b}m`,
   moveTo: (row, col) => `${ESC}${row};${col}H`,
@@ -24,6 +26,7 @@ export const ANSI = {
 
 // Catppuccin Mocha — clean OpenCode / Claude Code surfaces
 export const THEME = {
+  bright: ANSI.fg(245, 247, 255),
   text: ANSI.fg(205, 214, 244),        // #cdd6f4
   subtext: ANSI.fg(166, 173, 200),     // #a6adc8
   muted: ANSI.fg(108, 112, 134),       // #6c7086
@@ -291,17 +294,225 @@ export function wrapPlain(text, width) {
   return out.length ? out : [''];
 }
 
-function styleInlineMarkdown(line) {
-  let out = line;
-  out = out.replace(/`([^`]+)`/g, (_, code) => `${THEME.bgCode}${THEME.teal} ${code} ${ANSI.reset}${THEME.text}`);
-  out = out.replace(/\*\*([^*]+)\*\*/g, (_, b) => `${ANSI.bold}${THEME.text}${b}${ANSI.reset}${THEME.text}`);
+function oscLink(label, url) {
+  if (!url) return label;
+  return `\x1b]8;;${url}\x07${label}\x1b]8;;\x07`;
+}
+
+function wrapAnsi(str, width) {
+  const safeWidth = Math.max(8, width);
+  const input = String(str ?? '');
+  const tokens = input.split(/(\x1b\[[0-9;]*m|\x1b\]8;;[^\x07]*\x07)/g).filter((t) => t !== '');
+
+  // Flatten into styled word/space units so ANSI codes never split across lines
+  const units = [];
+  let activeSgr = '';
+  let activeLink = '';
+  for (const tok of tokens) {
+    if (tok.startsWith('\x1b[')) {
+      if (tok === '\x1b[0m') activeSgr = '';
+      else activeSgr += tok;
+      continue;
+    }
+    if (tok.startsWith('\x1b]8;;')) {
+      activeLink = tok === '\x1b]8;;\x07' ? '' : tok;
+      continue;
+    }
+    const parts = tok.split(/(\s+)/);
+    for (const p of parts) {
+      if (!p) continue;
+      units.push({ text: p, sgr: activeSgr, link: activeLink, isSpace: /^\s+$/.test(p) });
+    }
+  }
+
+  const lines = [];
+  let curLine = '';
+  let curWidth = 0;
+  let openSgr = '';
+  let openLink = '';
+
+  const flushLine = () => {
+    if (openLink) curLine += '\x1b]8;;\x07';
+    if (openSgr) curLine += ANSI.reset;
+    lines.push(curLine);
+    curLine = '';
+    curWidth = 0;
+    openSgr = '';
+    openLink = '';
+  };
+
+  const pushUnit = (text, sgr, link) => {
+    if (link !== openLink) {
+      if (openLink) curLine += '\x1b]8;;\x07';
+      if (link) curLine += link;
+      openLink = link;
+    }
+    if (sgr !== openSgr) {
+      if (openSgr) curLine += ANSI.reset;
+      if (sgr) curLine += sgr;
+      openSgr = sgr;
+    }
+    curLine += text;
+    curWidth += visibleLen(text);
+  };
+
+  for (const u of units) {
+    const w = visibleLen(u.text);
+    if (u.isSpace) {
+      if (curWidth === 0) continue;
+      if (curWidth + w <= safeWidth) {
+        pushUnit(u.text, u.sgr, u.link);
+      } else {
+        flushLine();
+      }
+      continue;
+    }
+    if (curWidth > 0 && curWidth + w > safeWidth) {
+      flushLine();
+    }
+    if (w <= safeWidth) {
+      pushUnit(u.text, u.sgr, u.link);
+    } else {
+      // Hard-break long word while keeping active styles
+      let rem = [...u.text];
+      while (rem.length > 0) {
+        let piece = '';
+        let pw = 0;
+        while (rem.length > 0) {
+          const ch = rem[0];
+          const cw = charWidth(ch);
+          if (pw + cw > safeWidth && piece.length > 0) break;
+          piece += ch;
+          pw += cw;
+          rem.shift();
+        }
+        if (curWidth + pw > safeWidth && curWidth > 0) {
+          flushLine();
+        }
+        pushUnit(piece, u.sgr, u.link);
+        if (rem.length > 0) {
+          flushLine();
+        }
+      }
+    }
+  }
+  if (curLine || lines.length === 0) flushLine();
+  return lines;
+}
+
+function styleInlineMarkdown(line, baseColor = THEME.text) {
+  // Protect inline code spans first so ** or _ inside code are untouched
+  const codeSpans = [];
+  let out = String(line ?? '').replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`${THEME.bgCode}${THEME.teal} ${code} ${ANSI.reset}${baseColor}`);
+    return `\uE000CODE${idx}\uE001`;
+  });
+
+  // Markdown links: [label](url)
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => {
+    const styled = `${THEME.blue}${ANSI.underline}${label}${ANSI.reset}${baseColor}`;
+    return oscLink(styled, url);
+  });
+
+  // Bare URLs (not already inside OSC 8)
+  out = out.replace(/(^|[\s(])(https?:\/\/[^\s)<>]+)/g, (_, pre, url) => {
+    const styled = `${THEME.blue}${ANSI.underline}${url}${ANSI.reset}${baseColor}`;
+    return `${pre}${oscLink(styled, url)}`;
+  });
+
+  // Bold (**text** or __text__)
+  out = out.replace(/\*\*([^*]+?)\*\*/g, (_, b) => `${ANSI.bold}${THEME.bright}${b}${ANSI.reset}${baseColor}`);
+  out = out.replace(/__([^_]+?)__/g, (_, b) => `${ANSI.bold}${THEME.bright}${b}${ANSI.reset}${baseColor}`);
+
+  // Strikethrough (~~text~~)
+  out = out.replace(/~~([^~]+?)~~/g, (_, s) => `${ANSI.strike}${THEME.muted}${s}${ANSI.reset}${baseColor}`);
+
+  // Italic (*text* or _text_)
+  out = out.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, (_, pre, it) => `${pre}${ANSI.italic}${THEME.lavender}${it}${ANSI.reset}${baseColor}`);
+  out = out.replace(/(^|\s)_([^_\n]+?)_(?=\s|[.,!?;:]|$)/g, (_, pre, it) => `${pre}${ANSI.italic}${THEME.lavender}${it}${ANSI.reset}${baseColor}`);
+
+  // Restore inline code spans
+  out = out.replace(/\uE000CODE(\d+)\uE001/g, (_, i) => codeSpans[Number(i)]);
+  return `${baseColor}${out}`;
+}
+
+function highlightCodeLine(raw) {
+  const trimmed = raw.trim();
+  if (/^(\/\/|#|\/\*|\*|--)/.test(trimmed)) {
+    return `${ANSI.italic}${THEME.muted}${raw}`;
+  }
+  let out = raw;
+  // Strings
+  out = out.replace(/("[^"]*"|'[^']*'|`[^`]*`)/g, (m) => `${THEME.green}${m}${THEME.teal}`);
+  // Keywords
+  out = out.replace(
+    /\b(const|let|var|function|async|await|return|if|else|for|while|import|export|from|class|new|try|catch|throw|def|True|False|None|null|true|false)\b/g,
+    (m) => `${THEME.mauve}${m}${THEME.teal}`
+  );
+  // Numbers
+  out = out.replace(/\b(\d+(?:\.\d+)?)\b/g, (m) => `${THEME.peach}${m}${THEME.teal}`);
+  return `${THEME.teal}${out}`;
+}
+
+function renderMarkdownTable(tableLines, innerW) {
+  const parsed = tableLines
+    .map((l) =>
+      l
+        .trim()
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((c) => c.trim())
+    )
+    .filter((cells) => cells.length > 0 && !cells.every((c) => /^:?-{2,}:?$/.test(c)));
+
+  if (parsed.length === 0) return [];
+  const colCount = Math.max(...parsed.map((r) => r.length));
+  const rawWidths = new Array(colCount).fill(3);
+  for (const row of parsed) {
+    for (let c = 0; c < colCount; c++) {
+      const plain = String(row[c] || '').replace(/\*\*|__|~~|`/g, '');
+      rawWidths[c] = Math.max(rawWidths[c], Math.min(36, visibleLen(plain)));
+    }
+  }
+  // Shrink proportionally if table exceeds innerW
+  const chrome = colCount * 3 + 1;
+  const maxContent = Math.max(colCount * 4, innerW - chrome);
+  const sumW = rawWidths.reduce((a, b) => a + b, 0);
+  const colWidths =
+    sumW <= maxContent
+      ? rawWidths
+      : rawWidths.map((w) => Math.max(4, Math.floor((w / sumW) * maxContent)));
+
+  const border = (l, m, r) =>
+    `  ${THEME.border}${l}${colWidths.map((w) => '─'.repeat(w + 2)).join(m)}${r}${ANSI.reset}`;
+
+  const out = [border('┌', '┬', '┐')];
+  parsed.forEach((row, rIdx) => {
+    const isHeader = rIdx === 0;
+    const cells = colWidths.map((w, c) => {
+      const rawCell = row[c] || '';
+      const styled = isHeader
+        ? `${ANSI.bold}${THEME.lavender}${rawCell.replace(/\*\*/g, '')}`
+        : styleInlineMarkdown(rawCell, THEME.text);
+      return ` ${fitAnsi(styled, w)} `;
+    });
+    out.push(`  ${THEME.border}│${ANSI.reset}${cells.join(`${THEME.border}│${ANSI.reset}`)}${THEME.border}│${ANSI.reset}`);
+    if (isHeader && parsed.length > 1) {
+      out.push(border('├', '┼', '┤'));
+    }
+  });
+  out.push(border('└', '┴', '┘'));
   return out;
 }
 
 /**
- * OpenCode / Claude Code style turn formatting:
- * - User turn: subtle full-width surface card with left accent bar `┃` (no chat-app "You 08:40 PM" header)
- * - Assistant turn: clean `✦` lead bullet + crisp indented Markdown prose & dark code cards
+ * OpenCode / Claude Code style rich turn formatting:
+ * - User turn: subtle full-width surface card with left accent bar `┃`
+ * - Assistant turn: clean `✦` lead bullet + ANSI-safe rich Markdown (bold, italic,
+ *   inline code, clickable links, Unicode tables, blockquotes, syntax-tinted code cards,
+ *   image & file attachment chips)
  * - System turn: subtle muted/colored single-line status note
  */
 export function formatMessageLines(msg, colW) {
@@ -333,14 +544,16 @@ export function formatMessageLines(msg, colW) {
     return lines;
   }
 
-  // Assistant turn — Claude Code / OpenCode clean prose style
+  // Assistant turn — rich OpenCode / Claude Code Markdown renderer
   const innerW = Math.max(12, colW - 3);
   const rawLines = String(msg.text || '').split('\n');
   let inCode = false;
   let firstContent = true;
 
-  for (const raw of rawLines) {
+  for (let li = 0; li < rawLines.length; li++) {
+    const raw = rawLines[li];
     const trimmed = raw.trim();
+
     if (trimmed.startsWith('```')) {
       inCode = !inCode;
       if (inCode) {
@@ -356,7 +569,7 @@ export function formatMessageLines(msg, colW) {
 
     if (inCode) {
       for (const cl of wrapPlain(raw, innerW - 2)) {
-        lines.push(`  ${THEME.bgCode}${THEME.teal} ${fitAnsi(cl, innerW - 2)} ${ANSI.reset}`);
+        lines.push(`  ${THEME.bgCode} ${fitAnsi(highlightCodeLine(cl), innerW - 2)} ${ANSI.reset}`);
       }
       continue;
     }
@@ -366,29 +579,112 @@ export function formatMessageLines(msg, colW) {
       continue;
     }
 
-    if (/^#{1,3}\s+/.test(trimmed)) {
-      const heading = trimmed.replace(/^#{1,3}\s+/, '');
+    // Markdown table block
+    if (/^\|.+\|$/.test(trimmed) && li + 1 < rawLines.length && /^\|.+\|$/.test(rawLines[li + 1].trim())) {
+      const tableLines = [raw];
+      while (li + 1 < rawLines.length && /^\|.+\|$/.test(rawLines[li + 1].trim())) {
+        li += 1;
+        tableLines.push(rawLines[li]);
+      }
+      const rendered = renderMarkdownTable(tableLines, innerW);
+      if (rendered.length > 0) {
+        if (firstContent) {
+          lines.push(`${THEME.blue}✦ ${THEME.muted}Table${ANSI.reset}`);
+          firstContent = false;
+        }
+        lines.push(...rendered);
+        continue;
+      }
+    }
+
+    // Rich Image card: ![Image: caption]
+    const imgMatch = trimmed.match(/^!\[Image:\s*([^\]]+)\]$/i);
+    if (imgMatch) {
+      const caption = imgMatch[1].trim();
+      const cardW = Math.min(innerW, Math.max(24, visibleLen(caption) + 12));
+      const top = `╭─ 🖼 Image ${'─'.repeat(Math.max(0, cardW - 13))}╮`;
+      const body = `│ ${fitAnsi(`${THEME.bright}${caption}`, cardW - 4)} │`;
+      const bot = `╰${'─'.repeat(Math.max(0, cardW - 2))}╯`;
+      lines.push(`  ${THEME.mauve}${top}${ANSI.reset}`);
+      lines.push(`  ${THEME.mauve}${body}${ANSI.reset}`);
+      lines.push(`  ${THEME.mauve}${bot}${ANSI.reset}`);
+      firstContent = false;
+      continue;
+    }
+
+    // File attachment chip: 📎 filename.ext
+    if (trimmed.startsWith('📎 ')) {
+      const fname = trimmed.slice(2).trim();
+      lines.push(`  ${THEME.bgSurface}${THEME.blue} 📎 ${ANSI.bold}${THEME.bright}${fname} ${ANSI.reset}`);
+      firstContent = false;
+      continue;
+    }
+
+    // Headings (# .. ####)
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      const heading = hMatch[2].replace(/\*\*/g, '');
       const marker = firstContent ? `${THEME.blue}✦ ` : '  ';
+      const hColor = level <= 2 ? `${ANSI.bold}${THEME.blue}` : `${ANSI.bold}${THEME.lavender}`;
       wrapPlain(heading, innerW).forEach((hl, i) => {
-        lines.push(`${i === 0 ? marker : '  '}${ANSI.bold}${THEME.lavender}${hl}${ANSI.reset}`);
+        lines.push(`${i === 0 ? marker : '  '}${hColor}${hl}${ANSI.reset}`);
+      });
+      if (level <= 2) {
+        lines.push(`  ${THEME.border}${'─'.repeat(Math.min(innerW, Math.max(12, visibleLen(heading))))}${ANSI.reset}`);
+      }
+      firstContent = false;
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (/^>\s?/.test(trimmed)) {
+      const quote = trimmed.replace(/^>\s?/, '');
+      const styled = styleInlineMarkdown(quote, THEME.subtext);
+      wrapAnsi(`${ANSI.italic}${styled}`, innerW - 3).forEach((ql) => {
+        lines.push(`  ${THEME.mauve}▎ ${ANSI.italic}${THEME.subtext}${ql}${ANSI.reset}`);
       });
       firstContent = false;
       continue;
     }
 
-    if (/^[-*]\s+/.test(trimmed)) {
-      const item = trimmed.replace(/^[-*]\s+/, '');
-      wrapPlain(item, innerW - 2).forEach((wl, i) => {
-        const pre = i === 0 ? `${THEME.teal}• ${THEME.text}` : `  ${THEME.text}`;
-        lines.push(`  ${pre}${styleInlineMarkdown(wl)}${ANSI.reset}`);
+    // Bullet list (- / * / •, including 2-space nested indent)
+    const bulletMatch = raw.match(/^(\s*)([-*•])\s+(.+)$/);
+    if (bulletMatch) {
+      const nest = Math.min(4, Math.floor(bulletMatch[1].length / 2) * 2);
+      const item = bulletMatch[3];
+      const styled = styleInlineMarkdown(item, THEME.text);
+      wrapAnsi(styled, Math.max(10, innerW - 2 - nest)).forEach((wl, i) => {
+        const pre = i === 0 ? `${' '.repeat(nest)}${THEME.teal}• ${THEME.text}` : `${' '.repeat(nest + 2)}${THEME.text}`;
+        lines.push(`  ${pre}${wl}${ANSI.reset}`);
       });
       firstContent = false;
       continue;
     }
 
-    wrapPlain(raw, innerW).forEach((pl, i) => {
+    // Numbered list (1. / 2. )
+    const numMatch = raw.match(/^(\s*)(\d+\.)\s+(.+)$/);
+    if (numMatch) {
+      const nest = Math.min(4, Math.floor(numMatch[1].length / 2) * 2);
+      const num = numMatch[2];
+      const item = numMatch[3];
+      const styled = styleInlineMarkdown(item, THEME.text);
+      wrapAnsi(styled, Math.max(10, innerW - num.length - 1 - nest)).forEach((wl, i) => {
+        const pre =
+          i === 0
+            ? `${' '.repeat(nest)}${THEME.peach}${num} ${THEME.text}`
+            : `${' '.repeat(nest + num.length + 1)}${THEME.text}`;
+        lines.push(`  ${pre}${wl}${ANSI.reset}`);
+      });
+      firstContent = false;
+      continue;
+    }
+
+    // Normal paragraph — style inline Markdown FIRST, then ANSI-aware wrap!
+    const styled = styleInlineMarkdown(raw, THEME.text);
+    wrapAnsi(styled, innerW).forEach((pl, i) => {
       const pre = firstContent && i === 0 ? `${THEME.blue}✦ ${THEME.text}` : `  ${THEME.text}`;
-      lines.push(`${pre}${styleInlineMarkdown(pl)}${ANSI.reset}`);
+      lines.push(`${pre}${pl}${ANSI.reset}`);
     });
     firstContent = false;
   }
@@ -396,7 +692,6 @@ export function formatMessageLines(msg, colW) {
   lines.push('');
   return lines;
 }
-
 function centerRow(content, W, colW) {
   const padL = Math.max(0, Math.floor((W - colW) / 2));
   return `${' '.repeat(padL)}${fitAnsi(content, colW)}`;
