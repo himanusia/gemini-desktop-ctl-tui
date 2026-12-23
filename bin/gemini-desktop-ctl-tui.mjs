@@ -11,18 +11,21 @@ import readline from 'node:readline';
 import {
   ANSI,
   MODELS,
-  SLASH_COMMANDS,
+  formatGdcError,
+  getSlashMatches,
   renderFrame,
+  resolveSlashCommand,
 } from '../src/render.mjs';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const GDC_BIN = process.env.GEMINI_CTL_BIN || path.join(os.homedir(), '.local', 'bin', 'gemini-desktop-ctl');
 
-function runGdc(args, timeoutMs = 45000) {
+function runGdc(args, timeoutMs = 45000, { restoreWindow = false } = {}) {
   return new Promise((resolve, reject) => {
     const env = {
       ...process.env,
       PATH: `/opt/homebrew/bin:${path.join(os.homedir(), '.local', 'bin')}:/usr/local/bin:/usr/bin:/bin`,
+      ...(restoreWindow ? { GEMINI_CTL_RESTORE_WINDOW: '1' } : {}),
     };
     execFile(
       GDC_BIN,
@@ -39,8 +42,8 @@ function runGdc(args, timeoutMs = 45000) {
   });
 }
 
-async function runGdcJson(args, timeoutMs = 45000) {
-  const out = await runGdc([...args, '--json'], timeoutMs);
+async function runGdcJson(args, timeoutMs = 45000, opts = {}) {
+  const out = await runGdc([...args, '--json'], timeoutMs, opts);
   return JSON.parse(out);
 }
 
@@ -58,6 +61,7 @@ Usage:
 Shortcuts inside TUI:
   Ctrl+B        Toggle sessions sidebar
   Ctrl+M        Open model picker (Helium / Neon / Carbon)
+  Ctrl+F        Toggle cross-Space --restore-window fallback
   Ctrl+A        Approve pending Allow/Izinkan prompt
   Ctrl+R        Refresh status, sessions, and latest reply
   Tab / Esc     Switch focus between sidebar and composer
@@ -65,7 +69,7 @@ Shortcuts inside TUI:
   Ctrl+C        Exit
 
 Slash commands:
-  /chats, /model [name], /new <prompt>, /read, /status, /acc, /clear, /help, /quit`);
+  /resume [query], /chats, /model [name], /new <prompt>, /read, /status, /acc, /foreground, /clear, /help, /quit`);
 }
 
 class GeminiDesktopTuiApp {
@@ -76,6 +80,7 @@ class GeminiDesktopTuiApp {
       currentModel: 'Neon',
       generating: false,
       approvalPending: false,
+      restoreWindow: process.env.GEMINI_CTL_RESTORE_WINDOW === '1',
       busyLabel: 'Connecting',
       spinnerIdx: 0,
       sidebarOpen: true,
@@ -92,6 +97,10 @@ class GeminiDesktopTuiApp {
     };
     this.spinTimer = null;
     this.exiting = false;
+  }
+
+  gdcOpts() {
+    return { restoreWindow: this.state.restoreWindow };
   }
 
   render() {
@@ -156,7 +165,7 @@ class GeminiDesktopTuiApp {
   async refreshChats() {
     this.setBusy('Loading sessions');
     try {
-      const ch = await runGdcJson(['list-chats'], 45000);
+      const ch = await runGdcJson(['list-chats'], 45000, this.gdcOpts());
       this.state.chats = (ch.chats || []).slice(0, 30);
       const activeIdx = this.state.chats.findIndex((c) => c.selected);
       if (activeIdx >= 0) {
@@ -165,7 +174,7 @@ class GeminiDesktopTuiApp {
       }
       this.state.connected = true;
     } catch (err) {
-      this.pushMsg('system', `Could not refresh sessions: ${err.message}`);
+      this.pushMsg('system', `Could not refresh sessions: ${formatGdcError(err)}`, { level: 'error' });
     }
     this.setBusy(null);
   }
@@ -174,7 +183,7 @@ class GeminiDesktopTuiApp {
     this.loadCachedSessions();
     this.setBusy('Syncing status');
     try {
-      const st = await runGdcJson(['status'], 45000);
+      const st = await runGdcJson(['status'], 45000, this.gdcOpts());
       this.state.connected = true;
       this.state.activeChat = st.activeChat?.title || st.window?.title || 'Gemini Desktop';
       this.state.currentModel = st.currentModel || this.state.currentModel;
@@ -187,12 +196,12 @@ class GeminiDesktopTuiApp {
       }
     } catch (err) {
       this.state.connected = false;
-      this.pushMsg('system', `Could not connect to Gemini Desktop: ${err.message}`);
+      this.pushMsg('system', `Could not connect to Gemini Desktop: ${formatGdcError(err)}`, { level: 'error' });
     }
 
     if (includeChats) {
       try {
-        const ch = await runGdcJson(['list-chats'], 45000);
+        const ch = await runGdcJson(['list-chats'], 45000, this.gdcOpts());
         this.state.chats = (ch.chats || []).slice(0, 30);
         const activeIdx = this.state.chats.findIndex((c) => c.selected);
         if (activeIdx >= 0) this.state.sidebarIdx = activeIdx;
@@ -201,7 +210,7 @@ class GeminiDesktopTuiApp {
 
     if (pullReply && this.state.connected) {
       try {
-        const rep = await runGdcJson(['read-reply'], 45000);
+        const rep = await runGdcJson(['read-reply'], 45000, this.gdcOpts());
         if (rep?.reply?.text) {
           this.pushMsg('assistant', rep.reply.text, { model: this.state.currentModel });
         }
@@ -212,21 +221,21 @@ class GeminiDesktopTuiApp {
   }
 
   async switchChat(title) {
-    this.setBusy(`Switching chat`);
+    this.setBusy('Switching chat');
     try {
-      const res = await runGdcJson(['switch-chat', title], 45000);
+      const res = await runGdcJson(['switch-chat', title], 45000, this.gdcOpts());
       this.state.activeChat = res.switchedTo || title;
       this.state.focus = 'input';
       this.state.messages = [];
       this.pushMsg('system', `Switched to "${this.state.activeChat}"`);
-      const rep = await runGdcJson(['read-reply'], 45000).catch(() => null);
+      const rep = await runGdcJson(['read-reply'], 45000, this.gdcOpts()).catch(() => null);
       if (rep?.reply?.text) {
         this.pushMsg('assistant', rep.reply.text, { model: this.state.currentModel });
       }
-      const ch = await runGdcJson(['list-chats'], 45000).catch(() => null);
+      const ch = await runGdcJson(['list-chats'], 45000, this.gdcOpts()).catch(() => null);
       if (ch?.chats) this.state.chats = ch.chats.slice(0, 30);
     } catch (err) {
-      this.pushMsg('system', `Failed to switch chat: ${err.message}`);
+      this.pushMsg('system', `Failed to switch chat: ${formatGdcError(err)}`, { level: 'error' });
     }
     this.setBusy(null);
   }
@@ -235,11 +244,11 @@ class GeminiDesktopTuiApp {
     this.state.modelModalOpen = false;
     this.setBusy(`Setting ${modelId}`);
     try {
-      const res = await runGdcJson(['set-model', modelId], 45000);
+      const res = await runGdcJson(['set-model', modelId], 45000, this.gdcOpts());
       this.state.currentModel = res.currentModel || modelId;
       this.pushMsg('system', `Model switched to ${this.state.currentModel}`);
     } catch (err) {
-      this.pushMsg('system', `Failed to set model: ${err.message}`);
+      this.pushMsg('system', `Failed to set model: ${formatGdcError(err)}`, { level: 'error' });
     }
     this.setBusy(null);
   }
@@ -247,95 +256,137 @@ class GeminiDesktopTuiApp {
   async approvePending() {
     this.setBusy('Approving');
     try {
-      const res = await runGdcJson(['approve', '--yes'], 45000);
+      const res = await runGdcJson(['approve', '--yes'], 45000, this.gdcOpts());
       this.state.approvalPending = false;
       this.pushMsg('system', `Approved: ${res.clicked?.label || 'Allow'} in ${res.windowTitle || this.state.activeChat}`);
     } catch (err) {
-      this.pushMsg('system', `Approve failed: ${err.message}`);
+      this.pushMsg('system', `Approve failed: ${formatGdcError(err)}`, { level: 'error' });
     }
     this.setBusy(null);
   }
 
-  async handleSubmit(rawLine) {
-    const line = rawLine.trim();
-    if (!line) return;
+  toggleForeground() {
+    this.state.restoreWindow = !this.state.restoreWindow;
+    this.pushMsg(
+      'system',
+      this.state.restoreWindow
+        ? 'Cross-Space fallback ENABLED (--restore-window). Actions can briefly bring Gemini Desktop forward if it is on another Space.'
+        : 'Cross-Space fallback DISABLED (silent background mode only).',
+      { level: this.state.restoreWindow ? 'warn' : 'info' }
+    );
+  }
 
-    if (line === '/quit' || line === '/exit') {
-      this.cleanupAndExit(0);
-      return;
-    }
-    if (line === '/clear') {
-      this.state.messages = [];
-      this.state.scrollOffset = 0;
+  async handleSubmit(rawLine, slashIdx = 0) {
+    const resolved = resolveSlashCommand(rawLine, slashIdx);
+    if (resolved.type === 'empty') return;
+
+    if (resolved.type === 'fill') {
+      this.state.input = resolved.input;
+      this.state.cursor = [...resolved.input].length;
       this.render();
       return;
     }
-    if (line === '/help') {
-      this.pushMsg(
-        'system',
-        'Shortcuts: Ctrl+B sidebar · Ctrl+M model picker · Ctrl+A approve · Ctrl+R refresh · PgUp/PgDn scroll · Ctrl+C quit\nCommands: /chats · /model [helium|neon|carbon] · /new <prompt> · /read · /status · /acc · /clear · /quit'
-      );
+
+    if (resolved.type === 'unknown') {
+      this.pushMsg('system', `Unknown command "${resolved.command}". Type /help to see available commands.`, { level: 'error' });
       return;
     }
-    if (line === '/resume' || line === '/chats') {
-      this.state.sidebarOpen = !this.state.sidebarOpen;
-      this.state.focus = this.state.sidebarOpen ? 'sidebar' : 'input';
-      this.render();
-      this.loadCachedSessions();
-      this.render();
-      if (this.state.sidebarOpen) {
+
+    if (resolved.type === 'command') {
+      const { cmd, arg } = resolved;
+      if (cmd === '/quit') {
+        this.cleanupAndExit(0);
+        return;
+      }
+      if (cmd === '/clear') {
+        this.state.messages = [];
+        this.state.scrollOffset = 0;
+        this.render();
+        return;
+      }
+      if (cmd === '/help') {
+        this.pushMsg(
+          'system',
+          'Shortcuts: Ctrl+B sidebar · Ctrl+M model · Ctrl+F cross-Space · Ctrl+A approve · Ctrl+R refresh · PgUp/Dn scroll · Ctrl+C quit\nCommands: /resume [query] · /chats · /model [helium|neon|carbon] · /new <prompt> · /read · /status · /acc · /foreground · /clear · /quit'
+        );
+        return;
+      }
+      if (cmd === '/foreground') {
+        this.toggleForeground();
+        return;
+      }
+      if (cmd === '/resume') {
+        if (arg) {
+          await this.switchChat(arg);
+          return;
+        }
+        this.state.sidebarOpen = true;
+        this.state.focus = 'sidebar';
+        this.loadCachedSessions();
+        this.render();
         void this.refreshChats();
+        return;
       }
-      return;
-    }
-    if (line === '/status') {
-      await this.refreshAll();
-      return;
-    }
-    if (line === '/read') {
-      await this.refreshAll({ pullReply: true });
-      return;
-    }
-    if (line === '/acc') {
-      await this.approvePending();
-      return;
-    }
-    if (line === '/model') {
-      this.state.modelModalOpen = true;
-      this.render();
-      return;
-    }
-    if (line.startsWith('/model ')) {
-      await this.setModel(line.slice(7).trim());
-      return;
-    }
-    if (line.startsWith('/new ')) {
-      const prompt = line.slice(5).trim();
-      this.pushMsg('user', prompt);
-      this.setBusy('Spawning task');
-      try {
-        const res = await runGdcJson(['spawn', prompt], 60000);
-        this.state.activeChat = res.agent?.chatTitle || this.state.activeChat;
-        this.pushMsg('system', `Started new Task session: ${this.state.activeChat}`);
-      } catch (err) {
-        this.pushMsg('system', `Spawn failed: ${err.message}`);
+      if (cmd === '/chats') {
+        this.state.sidebarOpen = !this.state.sidebarOpen;
+        this.state.focus = this.state.sidebarOpen ? 'sidebar' : 'input';
+        this.loadCachedSessions();
+        this.render();
+        if (this.state.sidebarOpen) {
+          void this.refreshChats();
+        }
+        return;
       }
-      this.setBusy(null);
+      if (cmd === '/status') {
+        await this.refreshAll();
+        return;
+      }
+      if (cmd === '/read') {
+        await this.refreshAll({ pullReply: true });
+        return;
+      }
+      if (cmd === '/acc') {
+        await this.approvePending();
+        return;
+      }
+      if (cmd === '/model') {
+        if (arg) {
+          await this.setModel(arg);
+        } else {
+          this.state.modelModalOpen = true;
+          this.render();
+        }
+        return;
+      }
+      if (cmd === '/new') {
+        this.pushMsg('user', arg);
+        this.setBusy('Spawning task');
+        try {
+          const res = await runGdcJson(['spawn', arg], 60000, this.gdcOpts());
+          this.state.activeChat = res.agent?.chatTitle || this.state.activeChat;
+          this.pushMsg('system', `Started new Task session: ${this.state.activeChat}`);
+        } catch (err) {
+          this.pushMsg('system', `Spawn failed: ${formatGdcError(err)}`, { level: 'error' });
+        }
+        this.setBusy(null);
+        return;
+      }
       return;
     }
 
     // Normal prompt -> send & wait
+    const line = resolved.text;
     this.pushMsg('user', line);
     this.setBusy('Waiting for Gemini');
     try {
-      const res = await runGdcJson(['send', '--wait', '--timeout', '180000', line], 200000);
+      const res = await runGdcJson(['send', '--wait', '--timeout', '180000', line], 200000, this.gdcOpts());
       if (res.windowTitle) {
         this.state.activeChat = String(res.windowTitle).replace(/^Gemini\s+[—-]\s+/i, '').trim() || this.state.activeChat;
       }
       if (res.status === 'awaiting_approval') {
         this.state.approvalPending = true;
         const btns = (res.approval?.buttons || []).map((b) => b.label).join(', ');
-        this.pushMsg('system', `Approval required [${btns || 'Allow'}] — press Ctrl+A or type /acc.`);
+        this.pushMsg('system', `Approval required [${btns || 'Allow'}] — press Ctrl+A or type /acc.`, { level: 'warn' });
       } else if (res.reply) {
         this.state.approvalPending = false;
         this.pushMsg('assistant', res.reply, { model: this.state.currentModel });
@@ -343,7 +394,7 @@ class GeminiDesktopTuiApp {
         this.pushMsg('system', `Status: ${res.status || 'completed'}`);
       }
     } catch (err) {
-      this.pushMsg('system', `Send error: ${err.message}`);
+      this.pushMsg('system', `Send error: ${formatGdcError(err)}`, { level: 'error' });
     }
     this.setBusy(null);
   }
@@ -385,12 +436,16 @@ class GeminiDesktopTuiApp {
       this.render();
       return;
     }
+    if (key.ctrl && key.name === 'f') {
+      this.toggleForeground();
+      return;
+    }
     if (key.ctrl && key.name === 'a') {
       void this.approvePending();
       return;
     }
     if (key.ctrl && key.name === 'r') {
-      void this.refreshAll({ pullReply: false });
+      void this.refreshAll({ pullReply: false, includeChats: this.state.sidebarOpen });
       return;
     }
     if (key.name === 'pageup') {
@@ -404,15 +459,13 @@ class GeminiDesktopTuiApp {
       return;
     }
     if (key.name === 'tab') {
-      if (this.state.input.startsWith('/') && !this.state.input.includes(' ')) {
-        const matches = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(this.state.input.toLowerCase()));
-        if (matches.length) {
-          const picked = matches[this.state.slashIdx % matches.length];
-          this.state.input = picked.cmd + (picked.cmd === '/new' ? ' ' : '');
-          this.state.cursor = [...this.state.input].length;
-          this.render();
-          return;
-        }
+      const matches = getSlashMatches(this.state.input);
+      if (matches.length) {
+        const picked = matches[((this.state.slashIdx % matches.length) + matches.length) % matches.length];
+        this.state.input = picked.cmd + (picked.requiresArg ? ' ' : '');
+        this.state.cursor = [...this.state.input].length;
+        this.render();
+        return;
       }
       if (this.state.sidebarOpen) {
         this.state.focus = this.state.focus === 'input' ? 'sidebar' : 'input';
@@ -441,11 +494,12 @@ class GeminiDesktopTuiApp {
     // Composer editing
     if (key.name === 'return') {
       const value = this.state.input;
+      const sIdx = this.state.slashIdx;
       this.state.input = '';
       this.state.cursor = 0;
       this.state.slashIdx = 0;
       this.render();
-      void this.handleSubmit(value);
+      void this.handleSubmit(value, sIdx);
       return;
     }
     if (key.name === 'backspace') {
@@ -454,6 +508,7 @@ class GeminiDesktopTuiApp {
         chars.splice(this.state.cursor - 1, 1);
         this.state.input = chars.join('');
         this.state.cursor -= 1;
+        this.state.slashIdx = 0;
         this.render();
       }
       return;
@@ -469,8 +524,9 @@ class GeminiDesktopTuiApp {
       return;
     }
     if (key.name === 'up') {
-      if (this.state.input.startsWith('/')) {
-        this.state.slashIdx = Math.max(0, this.state.slashIdx - 1);
+      const matches = getSlashMatches(this.state.input);
+      if (matches.length) {
+        this.state.slashIdx = (this.state.slashIdx - 1 + matches.length) % matches.length;
       } else {
         this.state.scrollOffset += 2;
       }
@@ -478,8 +534,9 @@ class GeminiDesktopTuiApp {
       return;
     }
     if (key.name === 'down') {
-      if (this.state.input.startsWith('/')) {
-        this.state.slashIdx += 1;
+      const matches = getSlashMatches(this.state.input);
+      if (matches.length) {
+        this.state.slashIdx = (this.state.slashIdx + 1) % matches.length;
       } else {
         this.state.scrollOffset = Math.max(0, this.state.scrollOffset - 2);
       }
@@ -489,6 +546,7 @@ class GeminiDesktopTuiApp {
     if (key.name === 'escape') {
       this.state.input = '';
       this.state.cursor = 0;
+      this.state.slashIdx = 0;
       this.render();
       return;
     }
@@ -514,7 +572,7 @@ class GeminiDesktopTuiApp {
 
   async start() {
     process.stdout.write(ANSI.altOn + ANSI.hideCursor);
-    readline.emitKeypressEvents(process.stdin);
+    readline.emitKeypressEvents(process.stdin, { escapeCodeTimeout: 50 });
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
     }
@@ -541,12 +599,11 @@ async function main() {
     process.exit(0);
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    // Non-TTY fallback: print live status snapshot cleanly
     try {
       const st = await runGdcJson(['status'], 45000);
       console.log(`Gemini Desktop TUI v${VERSION} — ${st.activeChat?.title || 'Gemini'} (${st.currentModel || 'Neon'})`);
     } catch (err) {
-      console.error(`Gemini Desktop TUI v${VERSION} — offline: ${err.message}`);
+      console.error(`Gemini Desktop TUI v${VERSION} — offline: ${formatGdcError(err)}`);
       process.exit(1);
     }
     process.exit(0);
@@ -563,7 +620,7 @@ const isEntrypoint = process.argv[1]
 if (isEntrypoint) {
   main().catch((err) => {
     process.stdout.write(ANSI.showCursor + ANSI.altOff);
-    console.error(`Fatal TUI error: ${err.message}`);
+    console.error(`Fatal TUI error: ${formatGdcError(err)}`);
     process.exit(1);
   });
 }
