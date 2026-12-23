@@ -135,7 +135,7 @@ Options:
     if (!agentId) {
       throw new Error('Spawn succeeded but no agent id was returned.');
     }
-    const pollArgs = ['poll', agentId, '--read', '--timeout', String(opts.timeoutMs), ...commonFlags];
+    const pollArgs = ['poll', agentId, '--namespace', opts.namespace, '--read', '--timeout', String(opts.timeoutMs), ...commonFlags];
     const polled = await runGdc(pollArgs, opts.timeoutMs + 30000);
     const entry = Array.isArray(polled.agents) ? polled.agents[0] : polled;
     result = {
