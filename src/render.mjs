@@ -1,6 +1,6 @@
 /**
  * OpenCode / Claude Code style full-screen ANSI 24-bit renderer (Catppuccin Mocha)
- * for gemini-desktop-ctl-tui v0.5.0. Zero external dependencies.
+ * for gemini-desktop-ctl-tui v0.6.0. Zero external dependencies.
  */
 
 const ESC = '\x1b[';
@@ -58,7 +58,10 @@ export const SLASH_COMMANDS = [
   { cmd: '/model', desc: 'Switch Gemini Desktop model (Helium / Neon / Carbon)' },
   { cmd: '/status', desc: 'Sync active session & conversation history' },
   { cmd: '/read', desc: 'Pull latest turns from active Gemini Desktop chat' },
-  { cmd: '/acc', desc: 'Approve pending Allow/Izinkan prompt' },
+  { cmd: '/acc', desc: 'Open/approve pending Allow/Izinkan prompt (Ctrl+A)' },
+  { cmd: '/stop', desc: 'Stop current Gemini Desktop response (Esc while generating)' },
+  { cmd: '/retry', desc: 'Retry after a Gemini Desktop session error (Ctrl+E)' },
+  { cmd: '/notify-test', desc: 'Send a test Orca notification + bell' },
   { cmd: '/foreground', desc: 'Toggle cross-Space --restore-window fallback (Ctrl+F)' },
   { cmd: '/clear', desc: 'Clear local viewport' },
   { cmd: '/help', desc: 'Show keyboard shortcuts & commands' },
@@ -417,6 +420,10 @@ export function renderFrame(state, cols = 100, rows = 30) {
     statusBadge = `${THEME.red}○ offline`;
   } else if (state.approvalPending) {
     statusBadge = `${THEME.red}${ANSI.bold}▲ approval`;
+  } else if (state.questionPending) {
+    statusBadge = `${THEME.peach}${ANSI.bold}? input needed`;
+  } else if (state.sessionError?.hasError) {
+    statusBadge = `${THEME.red}${ANSI.bold}✕ error`;
   } else if (state.generating) {
     statusBadge = `${THEME.yellow}◐ generating`;
   } else {
@@ -430,15 +437,30 @@ export function renderFrame(state, cols = 100, rows = 30) {
   const topGap = Math.max(1, colW - visibleLen(leftMeta) - visibleLen(rightMeta));
   const headerLine = `${THEME.bgMantle}${centerRow(`${leftMeta}${' '.repeat(topGap)}${rightMeta}`, W, colW)}${ANSI.reset}`;
 
-  // 2. Optional Approval Alert Strip
+  // 2. Optional Interactive Alert / Toast Strips
   const alertLines = [];
   if (state.approvalPending) {
-    const msg = ` ▲ Approval pending in Gemini Desktop — press Ctrl+A or /acc `;
+    const btns = (state.approval?.buttons || []).map((b) => b.label).slice(0, 3).join(' / ');
+    const msg = ` ▲ Approval needed [${btns || 'Allow'}] — press Ctrl+A to review & approve `;
     alertLines.push(`${THEME.bgSurfaceHi}${THEME.red}${ANSI.bold}${centerRow(truncatePlain(msg, colW), W, colW)}${ANSI.reset}`);
+  } else if (state.questionPending) {
+    const qPreview = state.question?.question || 'Gemini is asking a question';
+    const msg = ` ? ${qPreview} — press Ctrl+A to pick an option `;
+    alertLines.push(`${THEME.bgSurfaceHi}${THEME.peach}${ANSI.bold}${centerRow(truncatePlain(msg, colW), W, colW)}${ANSI.reset}`);
+  } else if (state.sessionError?.hasError) {
+    const msg = ` ✕ ${state.sessionError.message || 'Session error'} — press Ctrl+E or /retry `;
+    alertLines.push(`${THEME.bgSurfaceHi}${THEME.red}${ANSI.bold}${centerRow(truncatePlain(msg, colW), W, colW)}${ANSI.reset}`);
+  } else if (state.toast) {
+    const tColor = state.toast.level === 'error' ? THEME.red : state.toast.level === 'warn' ? THEME.yellow : THEME.green;
+    alertLines.push(`${THEME.bgSurface}${tColor}${centerRow(truncatePlain(` ${state.toast.text} `, colW), W, colW)}${ANSI.reset}`);
   }
 
   // 3. OpenCode / Claude Code Composer Card (3 rows: top pad, input line, bottom meta bar)
-  const inputFocused = !state.modelModalOpen && !state.sessionModalOpen;
+  const inputFocused =
+    !state.modelModalOpen &&
+    !state.sessionModalOpen &&
+    !state.approvalModalOpen &&
+    !state.questionModalOpen;
   const accent = inputFocused ? THEME.blue : THEME.border;
   const rawInput = state.input || '';
   const innerInputW = Math.max(12, colW - 6);
@@ -459,7 +481,11 @@ export function renderFrame(state, cols = 100, rows = 30) {
 
   const cwdLabel = truncatePlain(state.cwd || '~', 24);
   const compMetaLeft = `${THEME.mauve}◆ ${state.currentModel || 'Neon'}${THEME.muted} · Task · ${cwdLabel}`;
-  const compMetaRight = `${THEME.muted}enter send · / cmds · ctrl+p sessions`;
+  const compMetaRight = state.generating
+    ? `${THEME.yellow}esc stop${THEME.muted} · / cmds · ctrl+p sessions`
+    : state.attachedFileHint
+      ? `${THEME.teal}📎 ${truncatePlain(state.attachedFileHint, 22)}${THEME.muted} · enter send`
+      : `${THEME.muted}enter send · / cmds · ctrl+p sessions`;
   const compMetaGap = Math.max(1, colW - 3 - visibleLen(compMetaLeft) - visibleLen(compMetaRight));
 
   const composerRows = [
@@ -488,7 +514,7 @@ export function renderFrame(state, cols = 100, rows = 30) {
 
   // 4. Minimal bottom status bar (Row H)
   const sessionsCount = (state.chats || []).length;
-  const footLeft = ` ${THEME.muted}gemini-desktop-ctl-tui v0.5.0${sessionsCount ? ` · ${sessionsCount} sessions` : ''}`;
+  const footLeft = ` ${THEME.muted}gemini-desktop-ctl-tui v0.6.0${sessionsCount ? ` · ${sessionsCount} sessions` : ''}`;
   const footRight = `${THEME.muted}ctrl+p sessions · ctrl+m model · ctrl+f fg${state.restoreWindow ? '(on)' : ''} · ctrl+r sync · ctrl+c quit `;
   const footGap = Math.max(1, W - visibleLen(footLeft) - visibleLen(footRight));
   const footerLine = `${THEME.bgMantle}${footLeft}${' '.repeat(footGap)}${footRight}${ANSI.reset}`;
@@ -629,6 +655,76 @@ export function renderFrame(state, cols = 100, rows = 30) {
     });
     mLines.push(`${THEME.borderFocus}│${THEME.bgMantle}${THEME.muted}${fitAnsi('  ↑/↓ Navigate · Enter Select · Esc Cancel', modalW - 2)}${ANSI.reset}${THEME.borderFocus}│${ANSI.reset}`);
     mLines.push(`${THEME.borderFocus}╰${'─'.repeat(modalW - 2)}╯${ANSI.reset}`);
+    mLines.forEach((ln, idx) => {
+      frame += ANSI.moveTo(topRow + idx, leftCol) + ln;
+    });
+  }
+
+  // 8. Optional Centered Interactive Approval Modal (Ctrl+A or auto-popup)
+  if (state.approvalModalOpen && state.approval?.pending) {
+    const modalW = Math.min(72, W - 4);
+    const allowBtns = state.approval.buttons || [];
+    const denyBtns = state.approval.denyButtons || [];
+    const allChoices = [
+      ...allowBtns.map((b, i) => ({ ...b, kind: 'allow', keyHint: i === 0 ? 'Y' : String(i + 1) })),
+      ...denyBtns.map((b) => ({ ...b, kind: 'deny', keyHint: 'N' })),
+    ];
+    const ctxLines = wrapPlain(state.approval.context || 'Gemini Desktop is requesting permission to continue.', modalW - 6).slice(0, 4);
+    const modalH = ctxLines.length + Math.max(1, allChoices.length) + 6;
+    const topRow = Math.max(2, Math.floor((H - modalH) / 2));
+    const leftCol = Math.max(2, Math.floor((W - modalW) / 2));
+    const mLines = [];
+
+    const titleStr = ' ▲ Permission Required ';
+    mLines.push(`${THEME.red}╭─${ANSI.bold}${THEME.red}${titleStr}${ANSI.reset}${THEME.red}${'─'.repeat(Math.max(0, modalW - 3 - titleStr.length))}╮${ANSI.reset}`);
+    for (const cl of ctxLines) {
+      mLines.push(`${THEME.red}│${THEME.bgMantle}${fitAnsi(`  ${THEME.text}${cl}`, modalW - 2)}${ANSI.reset}${THEME.red}│${ANSI.reset}`);
+    }
+    mLines.push(`${THEME.red}├${'─'.repeat(modalW - 2)}┤${ANSI.reset}`);
+    const selIdx = Math.min(Math.max(0, state.approvalIdx || 0), Math.max(0, allChoices.length - 1));
+    allChoices.forEach((btn, idx) => {
+      const isSel = idx === selIdx;
+      const bg = isSel ? THEME.bgSurfaceHi : THEME.bgMantle;
+      const ptr = isSel ? `${THEME.blue}▸ ` : '  ';
+      const badgeColor = btn.kind === 'deny' ? THEME.red : THEME.green;
+      const row = ` ${ptr}${badgeColor}[${btn.keyHint}] ${ANSI.bold}${THEME.text}${truncatePlain(btn.label, modalW - 14)}`;
+      mLines.push(`${THEME.red}│${bg}${fitAnsi(row, modalW - 2)}${ANSI.reset}${THEME.red}│${ANSI.reset}`);
+    });
+    mLines.push(`${THEME.red}│${THEME.bgMantle}${THEME.muted}${fitAnsi('  Y Allow · N Deny · ↑/↓ Enter Select · Esc Dismiss', modalW - 2)}${ANSI.reset}${THEME.red}│${ANSI.reset}`);
+    mLines.push(`${THEME.red}╰${'─'.repeat(modalW - 2)}╯${ANSI.reset}`);
+    mLines.forEach((ln, idx) => {
+      frame += ANSI.moveTo(topRow + idx, leftCol) + ln;
+    });
+  }
+
+  // 9. Optional Centered Interactive Question Picker Modal (ask_question)
+  if (state.questionModalOpen && state.question?.pending) {
+    const modalW = Math.min(74, W - 4);
+    const opts = state.question.options || [];
+    const qLines = wrapPlain(state.question.question || 'Select an option:', modalW - 6).slice(0, 3);
+    const listH = Math.min(8, Math.max(2, opts.length));
+    const modalH = qLines.length + listH + 6;
+    const topRow = Math.max(2, Math.floor((H - modalH) / 2));
+    const leftCol = Math.max(2, Math.floor((W - modalW) / 2));
+    const mLines = [];
+
+    const titleStr = ' ? Gemini Question ';
+    mLines.push(`${THEME.peach}╭─${ANSI.bold}${THEME.peach}${titleStr}${ANSI.reset}${THEME.peach}${'─'.repeat(Math.max(0, modalW - 3 - titleStr.length))}╮${ANSI.reset}`);
+    for (const ql of qLines) {
+      mLines.push(`${THEME.peach}│${THEME.bgMantle}${fitAnsi(`  ${THEME.text}${ql}`, modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
+    }
+    mLines.push(`${THEME.peach}├${'─'.repeat(modalW - 2)}┤${ANSI.reset}`);
+    const selIdx = Math.min(Math.max(0, state.questionIdx || 0), Math.max(0, opts.length - 1));
+    opts.slice(0, listH).forEach((opt, idx) => {
+      const isSel = idx === selIdx;
+      const bg = isSel ? THEME.bgSurfaceHi : THEME.bgMantle;
+      const ptr = isSel ? `${THEME.peach}▸ ` : '  ';
+      const check = opt.selected ? `${THEME.green}● ` : `${THEME.muted}○ `;
+      const row = ` ${ptr}${check}${THEME.text}${truncatePlain(opt.label, modalW - 10)}`;
+      mLines.push(`${THEME.peach}│${bg}${fitAnsi(row, modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
+    });
+    mLines.push(`${THEME.peach}│${THEME.bgMantle}${THEME.muted}${fitAnsi('  ↑/↓ Navigate · Enter Choose · Esc Close & type custom reply', modalW - 2)}${ANSI.reset}${THEME.peach}│${ANSI.reset}`);
+    mLines.push(`${THEME.peach}╰${'─'.repeat(modalW - 2)}╯${ANSI.reset}`);
     mLines.forEach((ln, idx) => {
       frame += ANSI.moveTo(topRow + idx, leftCol) + ln;
     });

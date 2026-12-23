@@ -1,8 +1,10 @@
 /**
- * In-process direct Orca RPC client for gemini-desktop-ctl-tui v0.5.0.
+ * In-process direct Orca RPC client for gemini-desktop-ctl-tui v0.6.0.
  * - Eliminates per-action Node process spawns and repeated listWindows calls.
  * - Supports direct elementIndex fast-switching (1 AX scan instead of 2-3).
  * - Handles cross-Space fallback (--restore-window) with automatic focus return to Orca.
+ * - Surfaces approval prompts (with context + allow/deny buttons), interactive multiple-choice
+ *   questions, session errors (retry button), and stop-response control directly in-process.
  * - Maintains tiny local sidebar + per-session history caches for <50ms perceived switches.
  */
 import { execFile } from 'node:child_process';
@@ -89,7 +91,6 @@ export class LocalCacheStore {
         updatedAt: new Date().toISOString(),
         turns: turns.slice(-40),
       };
-      // Keep most recent 30 sessions
       const entries = Object.entries(map).sort((a, b) =>
         String(b[1].updatedAt || '').localeCompare(String(a[1].updatedAt || ''))
       );
@@ -127,7 +128,7 @@ export class FastGeminiClient {
       this._backend = new backendMod.OrcaComputerBackend({
         transport: 'rpc',
         timeoutMs: 30000,
-        restoreWindow: false, // We manage cross-Space retry + focus return explicitly below
+        restoreWindow: false, // Managed explicitly below for automatic focus return
       });
       return true;
     } catch {
@@ -159,6 +160,13 @@ export class FastGeminiClient {
     const activeChat = chats.find((c) => c.selected) || null;
     const modelBtn = p.findModelButton(nodes);
     const approval = p.detectApprovalPrompt(nodes);
+    const question = typeof p.detectInteractiveQuestion === 'function'
+      ? p.detectInteractiveQuestion(nodes)
+      : { pending: false, question: null, multiSelect: false, options: [], submitButton: null };
+    const sessionError = typeof p.detectSessionError === 'function'
+      ? p.detectSessionError(nodes)
+      : { hasError: false, message: null, retryButton: null, goBackButton: null };
+    const stopButton = typeof p.findStopButton === 'function' ? p.findStopButton(nodes) : null;
     const turns = p.extractConversationTurns(nodes);
     return {
       ok: true,
@@ -166,7 +174,12 @@ export class FastGeminiClient {
       activeChat,
       currentModel: modelBtn?.currentModel || null,
       generating: p.isGenerating(nodes),
-      approvalPending: approval.pending,
+      stopButton,
+      approvalPending: Boolean(approval.pending),
+      approval,
+      questionPending: Boolean(question.pending),
+      question,
+      sessionError,
       chats,
       turns,
     };
@@ -192,12 +205,76 @@ export class FastGeminiClient {
     return this.runCliJson(['list-chats'], 45000);
   }
 
-  /**
-   * Direct elementIndex fast-switch:
-   * - If knownIndex is provided, clicks immediately (0 pre-scans!).
-   * - Falls back to 1 lightweight scan (maxElements=120) only if index is missing or stale.
-   * - Then takes 1 compact snapshot (maxElements=200) after 180ms to pull fresh history.
-   */
+  async clickActionElement(elementIndex, waitAfterMs = 220) {
+    if (await this._ensureInProcess()) {
+      await this._clickWithSmartForeground(elementIndex);
+      if (waitAfterMs > 0) await sleep(waitAfterMs);
+      return this.syncSession({ maxElements: this.maxElements });
+    }
+    throw new Error('In-process backend unavailable for direct element click.');
+  }
+
+  async stopGenerating(knownStopIndex = null) {
+    if (await this._ensureInProcess()) {
+      let idx = knownStopIndex;
+      if (idx == null) {
+        const st = await this.syncSession({ maxElements: 160 });
+        idx = st.stopButton?.index ?? null;
+      }
+      if (idx == null) return { ok: false, stopped: false, reason: 'not_generating' };
+      try {
+        await this._clickWithSmartForeground(idx);
+      } catch (err) {
+        if (isStaleElementError(err)) {
+          const fresh = await this.syncSession({ maxElements: 160 });
+          if (!fresh.stopButton) return { ok: true, stopped: true };
+          await this._clickWithSmartForeground(fresh.stopButton.index);
+        } else {
+          throw err;
+        }
+      }
+      await sleep(220);
+      const after = await this.syncSession({ maxElements: this.maxElements });
+      return { ...after, stopped: !after.generating };
+    }
+    throw new Error('In-process backend unavailable for stop.');
+  }
+
+  async retrySessionError(knownRetryIndex = null) {
+    if (await this._ensureInProcess()) {
+      let idx = knownRetryIndex;
+      if (idx == null) {
+        const st = await this.syncSession({ maxElements: 180 });
+        idx = st.sessionError?.retryButton?.index ?? null;
+      }
+      if (idx == null) return { ok: false, retried: false, reason: 'no_retry_button' };
+      await this._clickWithSmartForeground(idx);
+      await sleep(250);
+      const after = await this.syncSession({ maxElements: this.maxElements });
+      return { ...after, retried: true };
+    }
+    throw new Error('In-process backend unavailable for retry.');
+  }
+
+  async answerQuestion({ optionIndex, submitIndex = null } = {}) {
+    if (await this._ensureInProcess()) {
+      if (optionIndex != null) {
+        await this._clickWithSmartForeground(optionIndex);
+        await sleep(180);
+      }
+      if (submitIndex != null) {
+        try {
+          await this._clickWithSmartForeground(submitIndex);
+          await sleep(220);
+        } catch (err) {
+          if (!isStaleElementError(err)) throw err;
+        }
+      }
+      return this.syncSession({ maxElements: this.maxElements });
+    }
+    throw new Error('In-process backend unavailable for answering question.');
+  }
+
   async switchChatFast(title, knownIndex = null) {
     if (await this._ensureInProcess()) {
       let clicked = false;
@@ -219,55 +296,53 @@ export class FastGeminiClient {
         const q = String(title || '').trim().toLowerCase();
         const match =
           chats.find((c) => c.title.toLowerCase() === q) ||
-          chats.find((c) => c.title.toLowerCase().includes(q)) ||
-          null;
+          chats.find((c) => c.title.toLowerCase().includes(q));
         if (!match) {
           throw new Error(`No sidebar chat matched "${title}".`);
         }
         usedIndex = match.index;
-        if (!match.selected) {
-          await this._clickWithSmartForeground(match.index);
-        }
+        await this._clickWithSmartForeground(match.index);
       }
 
       await sleep(180);
       const after = await this._backend.getAppState({ maxElements: this.maxElements });
       const afterNodes = this._mods.parserMod.parseTree(after.snapshot.treeText || '');
       const state = this._extractStateFromSnapshot(after.snapshot, afterNodes);
-      return {
-        ...state,
-        switchedTo: state.activeChat?.title || title,
-        elementIndex: usedIndex,
-      };
+      return { ...state, switchedTo: state.activeChat?.title || title, usedIndex };
     }
 
-    return this.runCliJson(['switch-chat', title, '--with-history'], 90000);
+    return this.runCliJson(['switch-chat', title, '--with-history'], 45000);
   }
 
-  runCli(args, timeoutMs = 45000) {
+  runCliJson(args, timeoutMs = 120000) {
+    const finalArgs = [...args];
+    if (this.restoreWindow && !finalArgs.includes('--restore-window')) {
+      finalArgs.push('--restore-window');
+    }
+    if (!finalArgs.includes('--json')) {
+      finalArgs.push('--json');
+    }
     return new Promise((resolve, reject) => {
-      const env = {
-        ...process.env,
-        PATH: `/opt/homebrew/bin:${path.join(os.homedir(), '.local', 'bin')}:/usr/local/bin:/usr/bin:/bin`,
-        ...(this.restoreWindow ? { GEMINI_CTL_RESTORE_WINDOW: '1' } : {}),
-      };
       execFile(
         this.gdcBin,
-        args,
-        { encoding: 'utf8', timeout: timeoutMs, env, maxBuffer: 10 * 1024 * 1024 },
+        finalArgs,
+        { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 },
         (err, stdout, stderr) => {
-          if (err) {
-            reject(new Error((stderr || stdout || err.message).trim()));
-            return;
+          const raw = (stdout || '').trim();
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed.ok === false) {
+                return reject(new Error(parsed.error || raw));
+              }
+              return resolve(parsed);
+            } catch {
+              if (!err) return resolve({ ok: true, raw });
+            }
           }
-          resolve(stdout.trim());
+          reject(new Error((stderr || err?.message || 'gemini-desktop-ctl failed').trim()));
         }
       );
     });
-  }
-
-  async runCliJson(args, timeoutMs = 45000) {
-    const out = await this.runCli([...args, '--json'], timeoutMs);
-    return JSON.parse(out);
   }
 }

@@ -14,7 +14,7 @@ import {
 test('TUI binary prints version and help cleanly', () => {
   const bin = path.resolve(import.meta.dirname, '../bin/gemini-desktop-ctl-tui.mjs');
   const ver = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /gemini-desktop-ctl-tui 0\.5\.0/);
+  assert.match(ver, /gemini-desktop-ctl-tui 0\.6\.0/);
   const help = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' });
   assert.match(help, /Ctrl\+P/);
   assert.match(help, /Ctrl\+M/);
@@ -95,4 +95,116 @@ test('LocalCacheStore persists and loads per-session history cleanly', () => {
   assert.equal(loaded.length, 2);
   assert.equal(loaded[1].text, 'Halo juga');
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+import http from 'node:http';
+import { OrcaNotifier } from '../src/orca-notify.mjs';
+
+test('OrcaNotifier posts valid /hook/gemini payloads + headers + OSC title + BEL', async () => {
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      received.push({
+        url: req.url,
+        token: req.headers['x-orca-agent-hook-token'],
+        params: Object.fromEntries(new URLSearchParams(body).entries()),
+      });
+      res.writeHead(200);
+      res.end('ok');
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+
+  const stdoutChunks = [];
+  const notifier = new OrcaNotifier({
+    env: {
+      ORCA_AGENT_HOOK_PORT: String(port),
+      ORCA_AGENT_HOOK_TOKEN: 'test-token-123',
+      ORCA_PANE_KEY: 'pane-abc',
+      ORCA_TAB_ID: 'tab-1',
+      ORCA_WORKTREE_ID: 'wt-1',
+    },
+    endpointPath: '/nonexistent/endpoint.env',
+    writeStdout: (c) => stdoutChunks.push(c),
+    bellEnabled: true,
+  });
+
+  const r1 = await notifier.notifyState('working', { chatTitle: 'Audit Remedi', message: 'Run audit' });
+  assert.equal(r1.sent, true);
+  const r2 = await notifier.notifyState('needs_input', { chatTitle: 'Audit Remedi', message: 'Allow folder?' });
+  assert.equal(r2.sent, true);
+  const r3 = await notifier.notifyState('done', { chatTitle: 'Audit Remedi', message: 'All passed' });
+  assert.equal(r3.sent, true);
+
+  server.close();
+  assert.equal(received.length, 3);
+  assert.equal(received[0].url, '/hook/gemini');
+  assert.equal(received[0].token, 'test-token-123');
+  assert.equal(JSON.parse(received[0].params.payload).hook_event_name, 'BeforeAgent');
+  assert.equal(JSON.parse(received[1].params.payload).hook_event_name, 'Notification');
+  assert.equal(JSON.parse(received[1].params.payload).notification_type, 'permission_prompt');
+  assert.equal(JSON.parse(received[2].params.payload).hook_event_name, 'AfterAgent');
+  assert.ok(stdoutChunks.some((c) => c.includes('\x1b]0;◐ Audit Remedi\x07')));
+  assert.ok(stdoutChunks.includes('\x07'));
+});
+
+test('renderFrame renders Approval Modal, Question Picker Modal, and Error Banner without wrap', () => {
+  const base = {
+    connected: true,
+    activeChat: 'Test Session',
+    currentModel: 'Neon',
+    cwd: '~/Code',
+    generating: false,
+    restoreWindow: true,
+    chats: [],
+    messages: [{ role: 'assistant', text: 'Waiting for your choice.' }],
+    input: '',
+    cursor: 0,
+  };
+
+  const approvalFrame = renderFrame({
+    ...base,
+    approvalPending: true,
+    approvalModalOpen: true,
+    approval: {
+      pending: true,
+      context: 'Allow access to /Users/mac/Code/project?',
+      buttons: [{ index: 42, label: 'Allow once' }, { index: 43, label: 'Allow always' }],
+      denyButtons: [{ index: 44, label: 'Deny' }],
+    },
+  }, 110, 32);
+  assert.ok(approvalFrame.includes('Permission Required'));
+  assert.ok(approvalFrame.includes('Allow once'));
+  assert.ok(approvalFrame.includes('Deny'));
+  assert.ok(!approvalFrame.includes('\n'));
+
+  const qFrame = renderFrame({
+    ...base,
+    questionPending: true,
+    questionModalOpen: true,
+    question: {
+      pending: true,
+      question: 'Which environment should we deploy?',
+      multiSelect: false,
+      options: [
+        { index: 51, label: 'Staging', selected: false },
+        { index: 52, label: 'Production', selected: false },
+      ],
+      submitButton: { index: 53, label: 'Submit' },
+    },
+  }, 110, 32);
+  assert.ok(qFrame.includes('Gemini Question'));
+  assert.ok(qFrame.includes('Staging'));
+  assert.ok(!qFrame.includes('\n'));
+
+  const errFrame = renderFrame({
+    ...base,
+    sessionError: { hasError: true, message: 'Session ended unexpectedly', retryButton: { index: 60, label: 'Try again' } },
+  }, 110, 32);
+  assert.ok(errFrame.includes('Session ended unexpectedly'));
+  assert.ok(errFrame.includes('/retry'));
+  assert.ok(!errFrame.includes('\n'));
 });
