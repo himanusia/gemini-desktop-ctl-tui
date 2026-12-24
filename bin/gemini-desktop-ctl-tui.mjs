@@ -734,15 +734,10 @@ class GeminiDesktopTuiApp {
     this.setBusy('Waiting for Gemini');
     void this.notifier.notifyState('working', { chatTitle: this.state.activeChat, message: line, force: true });
     try {
-      if (this.state.pinnedChat) {
-        const quick = await this.client.listChatsFast().catch(() => null);
-        const curSelected = quick?.chats?.find((c) => c.selected)?.title;
-        if (curSelected && curSelected.toLowerCase() !== this.state.pinnedChat.toLowerCase()) {
-          const target = quick.chats.find((c) => c.title.toLowerCase() === this.state.pinnedChat.toLowerCase());
-          await this.client.switchChatFast(this.state.pinnedChat, target?.index ?? null);
-        }
-      }
-      const res = await this.client.runCliJson(['send', '--wait', '--timeout', '180000', line], 200000);
+      const pinned = this.state.pinnedChat;
+      const to = pinned && !pinned.startsWith('(pending:') ? ['--to', pinned] : [];
+      const res = await this.client.runCliJson(['send', ...to, '--wait', '--timeout', '180000', line], 270000);
+      if (pinned && res.chatTitle) this.state.pinnedChat = res.chatTitle; // Gemini may have renamed it
       if (res.windowTitle) {
         this.state.activeChat = String(res.windowTitle).replace(/^Gemini\s+[—-]\s+/i, '').trim() || this.state.activeChat;
       }
