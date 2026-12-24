@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
+import { FastGeminiClient } from '../src/fast-client.mjs';
 import {
   filterSessions,
   formatGdcError,
@@ -18,6 +19,23 @@ test('TUI binary prints version and help cleanly', () => {
   const help = execFileSync(process.execPath, [bin, '--help'], { encoding: 'utf8' });
   assert.match(help, /Ctrl\+P/);
   assert.match(help, /Ctrl\+M/);
+});
+
+test('switching chats goes through the ctl, never through a remembered position', async () => {
+  const client = new FastGeminiClient({ gdcBin: '/nonexistent' });
+  const clicked = [];
+  const calls = [];
+  client._mods = { parserMod: { parseTree: () => [], extractSidebarChats: () => [{ title: 'Report B', index: 7 }] } };
+  client._backend = { clickElement: async (i) => clicked.push(i), getAppState: async () => ({ snapshot: {} }) };
+  client._extractStateFromSnapshot = () => ({ activeChat: { title: 'Report A' } });
+  client.runCliJson = async (args) => {
+    calls.push(args);
+    return { ok: true, switchedTo: 'Report A' };
+  };
+  const res = await client.switchChat('Report');
+  assert.deepEqual(clicked, []);
+  assert.deepEqual(calls, [['switch-chat', 'Report']]);
+  assert.equal(res.switchedTo, 'Report A');
 });
 
 test('resolveSlashCommand matches Claude Code / OpenCode behavior', () => {

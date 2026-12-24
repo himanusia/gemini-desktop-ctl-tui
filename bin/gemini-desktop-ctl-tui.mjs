@@ -414,7 +414,8 @@ class GeminiDesktopTuiApp {
     }
   }
 
-  async switchChat(title, knownIndex = null) {
+  async switchChat(title) {
+    const previous = { activeChat: this.state.activeChat, pinnedChat: this.state.pinnedChat };
     this.state.sessionModalOpen = false;
     this.state.activeChat = title;
     this.state.pinnedChat = title;
@@ -427,15 +428,16 @@ class GeminiDesktopTuiApp {
     this.actionInFlight = true;
     this.setBusy('Switching');
     try {
-      const chatObj = this.state.chats.find((c) => c.title.toLowerCase() === String(title).toLowerCase());
-      const idxToUse = knownIndex ?? chatObj?.index ?? null;
-      const res = await this.client.switchChatFast(title, idxToUse);
+      const res = await this.client.switchChat(title);
+      this.state.pinnedChat = res.switchedTo;
       this._applySnapshotState(res, { pullReply: true });
       if ((!res.turns || res.turns.length === 0) && cachedTurns.length === 0) {
         this.state.messages = [];
         this.pushMsg('system', `Switched to "${this.state.activeChat}" (no visible messages yet)`);
       }
     } catch (err) {
+      Object.assign(this.state, previous); // the next message must not go to a chat that did not open
+      this.applyTurns(this.cache.loadSessionHistory(previous.activeChat));
       this.pushMsg('system', `Failed to switch chat: ${formatGdcError(err)}`, { level: 'error' });
     } finally {
       this.actionInFlight = false;
@@ -735,7 +737,7 @@ class GeminiDesktopTuiApp {
     void this.notifier.notifyState('working', { chatTitle: this.state.activeChat, message: line, force: true });
     try {
       const pinned = this.state.pinnedChat;
-      const to = pinned && !pinned.startsWith('(pending:') ? ['--to', pinned] : [];
+      const to = pinned ? ['--to', pinned] : [];
       const res = await this.client.runCliJson(['send', ...to, '--wait', '--timeout', '180000', line], 270000);
       if (pinned && res.chatTitle) this.state.pinnedChat = res.chatTitle; // Gemini may have renamed it
       if (res.windowTitle) {
@@ -875,7 +877,7 @@ class GeminiDesktopTuiApp {
         this.render();
       } else if (key.name === 'return' && filtered[this.state.sessionIdx]) {
         const picked = filtered[this.state.sessionIdx];
-        void this.switchChat(picked.title, picked.index ?? null);
+        void this.switchChat(picked.title);
       } else if (key.name === 'backspace') {
         this.state.sessionFilter = [...this.state.sessionFilter].slice(0, -1).join('');
         this.state.sessionIdx = 0;
