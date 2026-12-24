@@ -317,43 +317,10 @@ export class FastGeminiClient {
     throw new Error('In-process backend unavailable for closing question.');
   }
 
-  async switchChatFast(title, knownIndex = null) {
-    if (await this._ensureInProcess()) {
-      let clicked = false;
-      let usedIndex = knownIndex;
-
-      if (knownIndex != null) {
-        try {
-          await this._clickWithSmartForeground(knownIndex);
-          clicked = true;
-        } catch (err) {
-          if (!isStaleElementError(err)) throw err;
-        }
-      }
-
-      if (!clicked) {
-        const scan = await this._backend.getAppState({ maxElements: 120 });
-        const nodes = this._mods.parserMod.parseTree(scan.snapshot.treeText || '');
-        const chats = this._mods.parserMod.extractSidebarChats(nodes);
-        const q = String(title || '').trim().toLowerCase();
-        const match =
-          chats.find((c) => c.title.toLowerCase() === q) ||
-          chats.find((c) => c.title.toLowerCase().includes(q));
-        if (!match) {
-          throw new Error(`No sidebar chat matched "${title}".`);
-        }
-        usedIndex = match.index;
-        await this._clickWithSmartForeground(match.index);
-      }
-
-      await sleep(180);
-      const after = await this._backend.getAppState({ maxElements: this.maxElements });
-      const afterNodes = this._mods.parserMod.parseTree(after.snapshot.treeText || '');
-      const state = this._extractStateFromSnapshot(after.snapshot, afterNodes);
-      return { ...state, switchedTo: state.activeChat?.title || title, usedIndex };
-    }
-
-    return this.runCliJson(['switch-chat', title, '--with-history'], 45000);
+  /** The ctl opens exactly one chat or fails. A remembered element index may point at another chat by now. */
+  async switchChat(title) {
+    const { switchedTo } = await this.runCliJson(['switch-chat', title], 60000);
+    return { ...(await this.syncSession()), switchedTo };
   }
 
   runCliJson(args, timeoutMs = 120000) {
